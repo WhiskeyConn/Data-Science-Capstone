@@ -1,0 +1,428 @@
+---
+title: "6. All-species analysis"
+format:
+  html:
+    toc: true
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+This file replaces `wa_allspecies_analysis.R`. It repeats the exploratory plots
+and the baseline vs. full comparison using every species, as a check on the
+trout and steelhead results. Render `05_allspecies_build.qmd` first, and
+`04_models.qmd` if you want the comparison at the end.
+
+```{r}
+library(dplyr)
+library(tidyr)
+library(readr)
+library(lubridate)
+library(ggplot2)
+
+water_order <- c("Cowlitz River", "Skagit River", "Klineline Pond")
+group_order <- c("Steelhead & trout", "Salmon", "Sturgeon", "Any / other / not asked")
+
+water_colors <- c("Cowlitz River" = "#257de0", "Skagit River" = "#f47230",
+                  "Klineline Pond" = "#00b894")
+group_colors <- c("Steelhead & trout" = "#257de0", "Salmon" = "#f47230",
+                  "Sturgeon" = "#00b894", "Any / other / not asked" = "#f2a600")
+
+theme_set(theme_minimal(base_size = 11) +
+            theme(panel.grid.minor = element_blank(),
+                  strip.text = element_text(hjust = 0, face = "bold")))
+
+interviews <- read_csv("../wa_allspecies_interviews_env.csv") %>%
+  mutate(water_body   = factor(water_body, water_order),
+         target_group = factor(target_group, group_order))
+
+daily <- read_csv("../wa_allspecies_daily_env.csv") %>%
+  mutate(water_body = factor(water_body, water_order),
+         month = month(date))
+```
+
+## Part A: exploratory plots
+
+### Who is fishing when
+
+```{r}
+#| fig-width: 11
+#| fig-height: 4.2
+interviews %>%
+  count(water_body, month, target_group) %>%
+  ggplot(aes(factor(month), n, fill = target_group)) +
+  geom_col() +
+  facet_wrap(~ water_body, scales = "free_y") +
+  scale_fill_manual(values = group_colors, drop = FALSE) +
+  labs(title = "Interviews by month and what anglers were targeting",
+       x = "Month", y = "Interviews", fill = NULL) +
+  theme(legend.position = "top")
+```
+
+### What was caught
+
+```{r}
+#| fig-width: 11
+#| fig-height: 4
+interviews %>%
+  group_by(water_body) %>%
+  summarise(`Steelhead & trout` = sum(trout_caught),
+            Salmon              = sum(salmon_caught),
+            `Other species`     = sum(other_caught)) %>%
+  pivot_longer(-water_body, names_to = "group", values_to = "fish") %>%
+  mutate(group = factor(group, c("Steelhead & trout", "Salmon", "Other species"))) %>%
+  ggplot(aes(group, fish, fill = group)) +
+  geom_col() +
+  geom_text(aes(label = scales::comma(fish)), vjust = -0.4, size = 3.3) +
+  facet_wrap(~ water_body, scales = "free_y") +
+  scale_fill_manual(values = c("Steelhead & trout" = "#257de0", "Salmon" = "#f47230",
+                               "Other species" = "#f2a600")) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.12))) +
+  labs(title = "Fish caught by species group (kept + released)", x = NULL, y = "Fish") +
+  theme(legend.position = "none")
+```
+
+### Catch rate by month and target
+
+```{r}
+#| fig-width: 11
+#| fig-height: 4.4
+interviews %>%
+  group_by(water_body, target_group, month) %>%
+  summarise(n = n(), cpue = sum(fish_caught) / sum(hours), .groups = "drop") %>%
+  filter(n >= 30) %>%
+  ggplot(aes(month, cpue, colour = target_group)) +
+  geom_line() +
+  geom_point(size = 2) +
+  facet_wrap(~ water_body, scales = "free_y") +
+  scale_colour_manual(values = group_colors, drop = FALSE) +
+  scale_x_continuous(breaks = 1:12) +
+  labs(title = "Catch rate (all species) by month, split by target (30+ interviews)",
+       x = "Month", y = "Fish per group-hour", colour = NULL) +
+  theme(legend.position = "top")
+```
+
+### Daily catch rate against each condition
+
+Same method as `02_exploratory_plots.qmd`: days with 5+ interviews, and a line
+through 8 equal-sized groups of days.
+
+```{r}
+daily5 <- daily %>%
+  filter(n_interviews >= 5) %>%
+  mutate(usgs_turbidity_log10 = log10(usgs_turbidity_fnu),
+         eco_turbidity_log10  = log10(eco_turbidity_mean))
+
+plot_conditions <- function(water, variables) {
+  days <- daily5 %>%
+    filter(water_body == water) %>%
+    select(date, fish_caught, group_hours, cpue, all_of(unname(variables))) %>%
+    pivot_longer(all_of(unname(variables)), names_to = "variable", values_to = "value") %>%
+    filter(!is.na(value), is.finite(value)) %>%
+    mutate(variable = factor(variable, unname(variables), names(variables)))
+
+  groups <- days %>%
+    group_by(variable) %>%
+    mutate(group = ntile(value, 8)) %>%
+    group_by(variable, group) %>%
+    summarise(value = median(value),
+              cpue  = sum(fish_caught) / sum(group_hours),
+              .groups = "drop")
+
+  ggplot(days, aes(value, cpue)) +
+    geom_point(colour = water_colors[[water]], alpha = 0.2) +
+    geom_line(data = groups, colour = water_colors[[water]]) +
+    geom_point(data = groups, colour = water_colors[[water]], size = 2.5) +
+    facet_wrap(~ variable, scales = "free_x", ncol = 3) +
+    coord_cartesian(ylim = c(0, quantile(days$cpue, 0.98))) +
+    labs(title = paste0(water, " (all species): daily catch rate vs. conditions"),
+         x = NULL, y = "Fish per group-hour")
+}
+```
+
+```{r}
+#| fig-width: 11
+#| fig-height: 7
+plot_conditions("Cowlitz River", c(
+  "Flow below Mayfield Dam (cfs)"       = "usgs_flow_cfs",
+  "Gage height, Lexington (ft)"         = "eco_gage_height_mean",
+  "Turbidity, Castle Rock (log10 FNU)"  = "usgs_turbidity_log10",
+  "Max air temperature (°C)"            = "air_tmax_c",
+  "3-day precipitation (mm)"            = "precip_3day_mm",
+  "Flow change from previous day (cfs)" = "usgs_flow_cfs_change1"))
+```
+
+```{r}
+#| fig-width: 11
+#| fig-height: 7
+plot_conditions("Skagit River", c(
+  "Flow near Concrete (cfs)"             = "usgs_flow_cfs",
+  "Water temperature, Mount Vernon (°C)" = "usgs_mv_water_temp_c",
+  "Water temperature, Ecology (°C)"      = "eco_water_temp_mean",
+  "Turbidity, Ecology (log10 NTU)"       = "eco_turbidity_log10",
+  "Max air temperature (°C)"             = "air_tmax_c",
+  "3-day precipitation (mm)"             = "precip_3day_mm"))
+```
+
+### Correlations by season
+
+```{r}
+correlation_vars <- c("usgs_flow_cfs", "eco_gage_height_mean", "usgs_turbidity_fnu",
+                      "usgs_mv_water_temp_c", "eco_water_temp_mean", "eco_turbidity_mean",
+                      "air_tmax_c", "precip_3day_mm")
+
+correlations <- function(days, period) {
+  days %>%
+    group_by(water_body) %>%
+    summarise(period = period,
+              n_days = n(),
+              across(all_of(correlation_vars),
+                     ~ if (sum(!is.na(.x)) >= 20)
+                         round(cor(.x, cpue, method = "spearman", use = "complete.obs"), 2)
+                       else NA))
+}
+
+bind_rows(
+  correlations(daily5, "All months"),
+  correlations(filter(daily5, month %in% c(12, 1, 2, 3, 4)), "Dec-Apr"),
+  correlations(filter(daily5, month %in% 5:8), "May-Aug"),
+  correlations(filter(daily5, month %in% 9:11), "Sep-Nov")
+) %>%
+  filter(n_days >= 25) %>%
+  knitr::kable()
+```
+
+## Part B: baseline vs. full models
+
+The models match `04_models.qmd`: each interview is one group, with month,
+trip details, `log(anglers)` and `log(hours)` in the baseline, and the conditions added in the full model. The
+all-species baseline also includes **what the anglers were targeting**, because
+salmon anglers and steelhead anglers catch at very different rates. Target
+groups with fewer than 100 interviews at a water body are counted as
+"Any / other / not asked". Klineline Pond is almost all trout anglers, so its
+model has no target term.
+
+```{r}
+model_data <- interviews %>%
+  mutate(water_body     = as.character(water_body),
+         target_group   = as.character(target_group),
+         fish           = fish_caught,
+         anglers        = angler_count,
+         month          = factor(month.abb[month], levels = month.abb),
+         complete       = trip_status == "Complete",
+         boat           = replace_na(angler_type == "Boat" | boat_used == "Yes", FALSE),
+         early_start    = start_hr < 7,
+         flow           = usgs_flow_cfs / 1000,
+         flow_change    = usgs_flow_cfs_change1 / 1000,
+         log2_turbidity = log2(usgs_turbidity_fnu),
+         water_temp     = usgs_mv_water_temp_c,
+         air_temp       = air_tmax_c,
+         rain_3day      = precip_3day_mm / 10) %>%
+  group_by(water_body, target_group) %>%
+  mutate(target_group = if (n() < 100) "Any / other / not asked" else target_group) %>%
+  ungroup() %>%
+  mutate(target_group = factor(target_group, group_order))
+```
+
+The helper functions are the same as in `04_models.qmd`.
+
+```{r}
+prepare <- function(data, conditions) {
+  data <- data %>%
+    drop_na(fish, anglers, hours, complete, all_of(conditions)) %>%
+    group_by(month) %>%
+    filter(n() >= 30) %>%
+    ungroup() %>%
+    mutate(month = droplevels(month), target_group = droplevels(target_group)) %>%
+    arrange(date)
+
+  cutoff <- quantile(data$date, 0.75, type = 1)
+  mutate(data, set = if_else(date <= cutoff, "train", "test"))
+}
+
+fit_nb <- function(formula, data) {
+  MASS::glm.nb(formula, data = data, control = glm.control(maxit = 100))
+}
+
+prediction_error <- function(observed, predicted) {
+  2 * mean(ifelse(observed > 0, observed * log(observed / predicted), 0) -
+             (observed - predicted))
+}
+
+compare_models <- function(data, model_a, model_b) {
+  fit_a <- fit_nb(model_a, data)
+  fit_b <- fit_nb(model_b, data)
+
+  train <- droplevels(filter(data, set == "train"))
+  test  <- filter(data, set == "test", month %in% train$month,
+                  target_group %in% train$target_group)
+  test <- test %>%
+    mutate(pred_a = predict(fit_nb(model_a, train), test, type = "response"),
+           pred_b = predict(fit_nb(model_b, train), test, type = "response"))
+
+  daily <- test %>%
+    group_by(date) %>%
+    summarise(n = n(),
+              observed = sum(fish) / sum(hours),
+              model_a  = sum(pred_a) / sum(hours),
+              model_b  = sum(pred_b) / sum(hours)) %>%
+    filter(n >= 5)
+
+  summary <- tibble(
+    AIC_baseline        = round(AIC(fit_a), 1),
+    AIC_full            = round(AIC(fit_b), 1),
+    LRT_p_value         = signif(anova(fit_a, fit_b)$`Pr(Chi)`[2], 3),
+    test_error_baseline = round(prediction_error(test$fish, test$pred_a), 4),
+    test_error_full     = round(prediction_error(test$fish, test$pred_b), 4),
+    daily_cor_baseline  = round(cor(daily$observed, daily$model_a), 3),
+    daily_cor_full      = round(cor(daily$observed, daily$model_b), 3))
+
+  list(summary = summary, daily = daily, fit_b = fit_b)
+}
+
+effects <- function(fit) {
+  ci <- confint.default(fit)
+  tibble(term       = names(coef(fit)),
+         rate_ratio = exp(coef(fit)),
+         low        = exp(ci[, 1]),
+         high       = exp(ci[, 2]),
+         p_value    = summary(fit)$coefficients[, 4])
+}
+```
+
+```{r}
+cowlitz <- model_data %>%
+  filter(water_body == "Cowlitz River") %>%
+  prepare(c("flow", "flow_change", "log2_turbidity", "air_temp", "rain_3day"))
+
+skagit <- model_data %>%
+  filter(water_body == "Skagit River") %>%
+  prepare(c("flow", "flow_change", "water_temp", "air_temp", "rain_3day"))
+
+klineline <- model_data %>%
+  filter(water_body == "Klineline Pond") %>%
+  prepare(c("air_temp", "rain_3day"))
+
+baseline_target <- fish ~ month + target_group + complete + boat + early_start + weekend +
+  log(anglers) + log(hours)
+
+baseline_no_target <- fish ~ month + complete + boat + early_start + weekend +
+  log(anglers) + log(hours)
+
+cowlitz_full <- update(baseline_target, ~ . + flow + flow_change + log2_turbidity +
+                         air_temp + rain_3day)
+skagit_full <- update(baseline_target, ~ . + flow + flow_change + water_temp +
+                        air_temp + rain_3day)
+klineline_full <- update(baseline_no_target, ~ . + air_temp + rain_3day)
+```
+
+```{r}
+results_cowlitz   <- compare_models(cowlitz,   baseline_target,    cowlitz_full)
+results_skagit    <- compare_models(skagit,    baseline_target,    skagit_full)
+results_klineline <- compare_models(klineline, baseline_no_target, klineline_full)
+
+comparison <- bind_rows("Cowlitz River"  = results_cowlitz$summary,
+                        "Skagit River"   = results_skagit$summary,
+                        "Klineline Pond" = results_klineline$summary,
+                        .id = "water_body")
+knitr::kable(comparison)
+```
+
+### Effect of each variable
+
+```{r}
+#| fig-width: 12
+#| fig-height: 6.5
+variable_labels <- c(
+  "target_groupSalmon"                  = "Targeting salmon (vs. steelhead/trout)",
+  "target_groupSturgeon"                = "Targeting sturgeon (vs. steelhead/trout)",
+  "target_groupAny / other / not asked" = "Any/other target (vs. steelhead/trout)",
+  "completeTRUE"    = "Complete trip",
+  "boatTRUE"        = "Boat angler",
+  "early_startTRUE" = "Started before 7 a.m.",
+  "weekendTRUE"     = "Weekend",
+  "flow"            = "Flow (+1,000 cfs)",
+  "flow_change"     = "Flow change from previous day (+1,000 cfs)",
+  "log2_turbidity"  = "Turbidity (doubled)",
+  "water_temp"      = "Water temperature (+1 °C)",
+  "air_temp"        = "Max air temperature (+1 °C)",
+  "rain_3day"       = "3-day precipitation (+10 mm)")
+
+environmental <- c("flow", "flow_change", "log2_turbidity", "water_temp", "air_temp", "rain_3day")
+
+all_effects <- bind_rows("Cowlitz River"  = effects(results_cowlitz$fit_b),
+                         "Skagit River"   = effects(results_skagit$fit_b),
+                         "Klineline Pond" = effects(results_klineline$fit_b),
+                         .id = "water_body") %>%
+  filter(term %in% names(variable_labels)) %>%
+  mutate(label = factor(variable_labels[term], rev(variable_labels)),
+         type  = if_else(term %in% environmental, "Environmental", "Trip & target"),
+         water_body = factor(water_body, water_order))
+
+ggplot(all_effects, aes(rate_ratio, label, colour = water_body)) +
+  geom_vline(xintercept = 1, colour = "grey60") +
+  geom_errorbar(aes(xmin = low, xmax = high), width = 0.25, orientation = "y") +
+  geom_point(size = 2.5) +
+  facet_grid(type ~ water_body, scales = "free_y", space = "free_y") +
+  scale_colour_manual(values = water_colors) +
+  scale_x_log10() +
+  labs(title = "All species: effect of each variable on catch (full model, 95% CI)",
+       x = "Rate ratio (log scale)", y = NULL) +
+  theme(legend.position = "none")
+```
+
+### Test period: observed vs. predicted
+
+```{r}
+#| fig-width: 11
+#| fig-height: 9
+bind_rows("Cowlitz River"  = results_cowlitz$daily,
+          "Skagit River"   = results_skagit$daily,
+          "Klineline Pond" = results_klineline$daily,
+          .id = "water_body") %>%
+  pivot_longer(c(observed, model_a, model_b), names_to = "series", values_to = "cpue") %>%
+  mutate(series = factor(series, c("observed", "model_a", "model_b"),
+                         c("Observed", "Baseline model", "Full model")),
+         water_body = factor(water_body, water_order)) %>%
+  ggplot(aes(date, cpue, colour = series)) +
+  geom_line() +
+  facet_wrap(~ water_body, scales = "free", ncol = 1) +
+  scale_colour_manual(values = c("Observed" = "grey60", "Baseline model" = "#257de0",
+                                 "Full model" = "#f47230")) +
+  labs(title = "All species, test period: observed vs. predicted daily catch rate",
+       x = NULL, y = "Fish per group-hour", colour = NULL) +
+  theme(legend.position = "top")
+```
+
+## Trout only vs. all species
+
+Did adding conditions improve test predictions in either analysis? This uses
+the trout results saved by `04_models.qmd`. A negative percentage means the
+conditions made the predictions better.
+
+```{r}
+#| fig-width: 9
+#| fig-height: 4.5
+both <- bind_rows(
+  "Trout & steelhead only" = read_csv("../model_results/model_comparison.csv"),
+  "All species"            = comparison,
+  .id = "analysis") %>%
+  mutate(pct_change = round(100 * (test_error_full - test_error_baseline) /
+                              test_error_baseline, 1),
+         water_body = factor(water_body, water_order),
+         analysis   = factor(analysis, c("Trout & steelhead only", "All species")))
+
+both %>%
+  select(analysis, water_body, test_error_baseline, test_error_full, pct_change, LRT_p_value) %>%
+  knitr::kable()
+
+ggplot(both, aes(water_body, pct_change, fill = analysis)) +
+  geom_hline(yintercept = 0, colour = "grey40") +
+  geom_col(position = "dodge") +
+  scale_fill_manual(values = c("Trout & steelhead only" = "#257de0", "All species" = "#f47230")) +
+  labs(title = "Change in test error from adding environmental conditions",
+       subtitle = "Below 0 = conditions improved predictions",
+       x = NULL, y = "% change in test error", fill = NULL) +
+  theme(legend.position = "top")
+```

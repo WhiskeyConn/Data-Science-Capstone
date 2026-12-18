@@ -1,0 +1,266 @@
+---
+title: "3. Seasonal patterns, spikes and falls"
+format:
+  html:
+    toc: true
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+This file is new. It looks at how the conditions and the catch rate change
+through the year, and whether the days with unusually high or low catch rates
+(spikes and falls) have different conditions. Render `01_build_dataset.qmd`
+first.
+
+```{r}
+library(dplyr)
+library(tidyr)
+library(readr)
+library(lubridate)
+library(ggplot2)
+```
+
+Every plot and table is also saved as a PNG for the presentation, in
+`presentation_images/03_seasonal_patterns`. Tables are saved as a CSV too.
+`save_images.R` (in this folder) holds the two saving functions.
+
+```{r}
+source("save_images.R")
+image_folder <- "../presentation_images/03_seasonal_patterns"
+
+water_order <- c("Cowlitz River", "Skagit River", "Klineline Pond")
+water_colors <- c("Cowlitz River" = "#257de0", "Skagit River" = "#f47230",
+                  "Klineline Pond" = "#00b894")
+season_order <- c("Winter", "Spring", "Summer", "Fall")
+
+theme_set(theme_minimal(base_size = 11) +
+            theme(panel.grid.minor = element_blank(),
+                  strip.text = element_text(hjust = 0, face = "bold")))
+```
+
+Seasons are the standard three-month blocks: winter is December to February,
+spring March to May, summer June to August and fall September to November.
+As in the other files, the daily catch rate only uses days with 5 or more
+interviews.
+
+```{r}
+daily <- read_csv("../wa_daily_env.csv") %>%
+  filter(n_interviews >= 5) %>%
+  mutate(water_body = factor(water_body, water_order),
+         month  = month(date),
+         season = case_when(month %in% c(12, 1, 2) ~ "Winter",
+                            month %in% 3:5         ~ "Spring",
+                            month %in% 6:8         ~ "Summer",
+                            TRUE                   ~ "Fall"),
+         season = factor(season, season_order))
+
+count(daily, water_body, season) %>%
+  pivot_wider(names_from = season, values_from = n, values_fill = 0) %>%
+  save_table("03_survey_days_by_season")
+```
+
+## How each variable changes through the year
+
+Each panel shows the monthly median of one variable, on the days anglers were
+interviewed. The top row is the catch rate, so you can line up its rises and
+drops with the conditions underneath. Months with fewer than 10 survey days are
+left out.
+
+```{r}
+#| fig-width: 11
+#| fig-height: 10
+seasonal_vars <- c(
+  "Catch rate (fish per group-hour)" = "cpue",
+  "Flow (cfs)"                        = "usgs_flow_cfs",
+  "Turbidity, USGS (FNU)"             = "usgs_turbidity_fnu",
+  "Water temperature, Mount Vernon (°C)" = "usgs_mv_water_temp_c",
+  "Max air temperature (°C)"          = "air_tmax_c",
+  "3-day precipitation (mm)"          = "precip_3day_mm")
+
+monthly <- daily %>%
+  pivot_longer(all_of(unname(seasonal_vars)), names_to = "variable", values_to = "value") %>%
+  filter(!is.na(value)) %>%
+  group_by(water_body, variable, month) %>%
+  summarise(days = n(), value = median(value), .groups = "drop") %>%
+  filter(days >= 10) %>%
+  mutate(variable = factor(variable, unname(seasonal_vars), names(seasonal_vars)))
+
+monthly_plot <- ggplot(monthly, aes(month, value, colour = water_body)) +
+  annotate("rect", xmin = 2.5, xmax = 5.5, ymin = -Inf, ymax = Inf, alpha = 0.06) +
+  annotate("rect", xmin = 8.5, xmax = 11.5, ymin = -Inf, ymax = Inf, alpha = 0.06) +
+  geom_line() +
+  geom_point(size = 2) +
+  facet_grid(variable ~ water_body, scales = "free_y", switch = "y") +
+  scale_colour_manual(values = water_colors) +
+  scale_x_continuous(breaks = 1:12, limits = c(1, 12)) +
+  labs(title = "Monthly medians (shaded = spring and fall)", x = "Month", y = NULL) +
+  theme(legend.position = "none", strip.placement = "outside")
+
+save_plot(monthly_plot, "03_monthly_medians")
+```
+
+## One fishing season day by day
+
+The monthly view hides short spikes. These plots follow one busy year for each
+water body day by day, with the catch rate on top and the conditions below.
+Change the year to look at a different season.
+
+```{r}
+plot_timeline <- function(water, which_year, variables) {
+  daily %>%
+    filter(water_body == water, year(date) == which_year) %>%
+    select(date, all_of(unname(variables))) %>%
+    pivot_longer(-date, names_to = "variable", values_to = "value") %>%
+    filter(!is.na(value)) %>%
+    mutate(variable = factor(variable, unname(variables), names(variables))) %>%
+    ggplot(aes(date, value)) +
+    geom_line(colour = water_colors[[water]]) +
+    geom_point(colour = water_colors[[water]], size = 1) +
+    facet_wrap(~ variable, ncol = 1, scales = "free_y", strip.position = "left") +
+    labs(title = paste(water, which_year), x = NULL, y = NULL) +
+    theme(strip.placement = "outside")
+}
+```
+
+```{r}
+#| fig-width: 11
+#| fig-height: 7
+plot_timeline("Cowlitz River", 2025, c(
+  "Catch rate"         = "cpue",
+  "Flow (cfs)"         = "usgs_flow_cfs",
+  "Turbidity (FNU)"    = "usgs_turbidity_fnu",
+  "3-day precip (mm)"  = "precip_3day_mm")) %>%
+  save_plot("03_cowlitz_2025_timeline")
+```
+
+```{r}
+#| fig-width: 11
+#| fig-height: 7
+plot_timeline("Skagit River", 2024, c(
+  "Catch rate"            = "cpue",
+  "Flow (cfs)"            = "usgs_flow_cfs",
+  "Water temperature (°C)" = "usgs_mv_water_temp_c",
+  "3-day precip (mm)"     = "precip_3day_mm")) %>%
+  save_plot("03_skagit_2024_timeline")
+```
+
+```{r}
+#| fig-width: 11
+#| fig-height: 5.5
+plot_timeline("Klineline Pond", 2000, c(
+  "Catch rate"               = "cpue",
+  "Max air temperature (°C)" = "air_tmax_c",
+  "3-day precip (mm)"        = "precip_3day_mm")) %>%
+  save_plot("03_klineline_2000_timeline")
+```
+
+## Spikes and falls
+
+Catch rates are naturally higher in some months than others, so a spike has to
+be judged against what is normal for that month. For each day:
+
+1. **Normal rate** = the pooled catch rate for that water body and month
+2. **Relative rate** = that day's catch rate divided by the normal rate
+   (2 means twice as good as usual for the month)
+3. The top 10% of days by relative rate are **spikes**, the bottom 10% are
+   **falls**, and everything else is **typical**
+
+```{r}
+daily <- daily %>%
+  group_by(water_body, month) %>%
+  mutate(normal_rate = sum(trout_caught) / sum(group_hours)) %>%
+  filter(normal_rate > 0) %>%   # a month with no fish at all has no "normal"
+  group_by(water_body) %>%
+  mutate(relative_rate = cpue / normal_rate,
+         day_type = case_when(relative_rate >= quantile(relative_rate, 0.9) ~ "Spike",
+                              relative_rate <= quantile(relative_rate, 0.1) ~ "Fall",
+                              TRUE                                          ~ "Typical"),
+         day_type = factor(day_type, c("Fall", "Typical", "Spike"))) %>%
+  ungroup()
+
+count(daily, water_body, day_type) %>%
+  pivot_wider(names_from = day_type, values_from = n) %>%
+  save_table("03_spike_fall_counts")
+```
+
+The conditions are compared the same way: each value minus the median for that
+water body and month. A positive number means the condition was higher than
+usual for that time of year. If spikes happen on high-flow days, for example,
+the "Spike" box for flow should sit above zero.
+
+```{r}
+#| fig-width: 11
+#| fig-height: 8
+compare_vars <- c(
+  "Flow (cfs)"                       = "usgs_flow_cfs",
+  "Flow change from previous day (cfs)" = "usgs_flow_cfs_change1",
+  "Turbidity, USGS (FNU)"            = "usgs_turbidity_fnu",
+  "Water temperature, Mount Vernon (°C)" = "usgs_mv_water_temp_c",
+  "Max air temperature (°C)"         = "air_tmax_c",
+  "3-day precipitation (mm)"         = "precip_3day_mm")
+
+vs_normal <- daily %>%
+  pivot_longer(all_of(unname(compare_vars)), names_to = "variable", values_to = "value") %>%
+  filter(!is.na(value)) %>%
+  group_by(water_body, variable, month) %>%
+  mutate(difference = value - median(value)) %>%
+  ungroup() %>%
+  mutate(variable = factor(variable, unname(compare_vars), names(compare_vars)))
+
+spike_plot <- ggplot(vs_normal, aes(day_type, difference, fill = day_type)) +
+  geom_hline(yintercept = 0, colour = "grey50") +
+  geom_boxplot(outlier.alpha = 0.2) +
+  facet_grid(variable ~ water_body, scales = "free_y", switch = "y") +
+  scale_fill_manual(values = c(Fall = "#e15759", Typical = "grey80", Spike = "#59a14f")) +
+  labs(title = "Conditions on fall, typical and spike days (difference from the monthly median)",
+       x = NULL, y = NULL) +
+  theme(legend.position = "none", strip.placement = "outside")
+
+save_plot(spike_plot, "03_spike_fall_conditions")
+```
+
+The same comparison as a table of medians:
+
+```{r}
+vs_normal %>%
+  group_by(water_body, variable, day_type) %>%
+  summarise(median_difference = round(median(difference), 2), .groups = "drop") %>%
+  pivot_wider(names_from = day_type, values_from = median_difference) %>%
+  save_table("03_spike_fall_medians")
+```
+
+A Kruskal-Wallis test checks whether the three day types differ for each
+condition. A small p-value means the condition is different on spike or fall
+days. With 12 or so tests, expect one to be under 0.05 by chance.
+
+```{r}
+vs_normal %>%
+  group_by(water_body, variable) %>%
+  filter(n_distinct(day_type) == 3) %>%
+  summarise(days = n(),
+            p_value = round(kruskal.test(difference, day_type)$p.value, 3),
+            .groups = "drop") %>%
+  save_table("03_spike_fall_tests")
+```
+
+## Correlations within each season
+
+Spearman correlation between the daily catch rate and each condition, run
+separately within each season. A relationship that changes sign or size between
+seasons is a sign of an interaction, which the model file tests formally.
+Seasons with fewer than 25 survey days are left out.
+
+```{r}
+daily %>%
+  group_by(water_body, season) %>%
+  filter(n() >= 25) %>%
+  summarise(days = n(),
+            across(all_of(unname(compare_vars)),
+                   ~ if (sum(!is.na(.x)) >= 20)
+                       round(cor(.x, cpue, method = "spearman", use = "complete.obs"), 2)
+                     else NA),
+            .groups = "drop") %>%
+  save_table("03_correlations_by_season")
+```

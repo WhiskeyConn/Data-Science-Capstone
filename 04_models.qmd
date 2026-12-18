@@ -1,0 +1,530 @@
+---
+title: "4. Models: effort, conditions and seasons"
+format:
+  html:
+    toc: true
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+This file replaces `wa_models.R`. It fits negative binomial models of the
+number of trout or steelhead caught in each interview and answers three
+questions:
+
+1. **Effort:** each interview is treated as one group. How does catch change
+   with the number of anglers in the group and the hours they fished?
+2. **Conditions:** do environmental conditions predict catch better than a
+   model that only knows the month and the trip details?
+3. **Seasons:** does the effect of each condition change between seasons?
+
+Render `01_build_dataset.qmd` first.
+
+```{r}
+library(dplyr)
+library(tidyr)
+library(readr)
+library(lubridate)
+library(stringr)
+library(ggplot2)
+```
+
+Every plot and table is also saved as a PNG for the presentation, in
+`presentation_images/04_models`. Tables are saved as a CSV too.
+`save_images.R` (in this folder) holds the two saving functions.
+
+```{r}
+source("save_images.R")
+image_folder <- "../presentation_images/04_models"
+
+water_order <- c("Cowlitz River", "Skagit River", "Klineline Pond")
+water_colors <- c("Cowlitz River" = "#257de0", "Skagit River" = "#f47230",
+                  "Klineline Pond" = "#00b894")
+
+theme_set(theme_minimal(base_size = 11) +
+            theme(panel.grid.minor = element_blank(),
+                  strip.text = element_text(hjust = 0, face = "bold")))
+```
+
+## Model variables
+
+| Variable | Meaning |
+|---|---|
+| `fish` | trout or steelhead caught in the interview (kept + released) |
+| `hours` | hours the group fished |
+| `anglers` | number of anglers in the group (a predictor, never used to divide the catch) |
+| `month` | month of the trip. Each month gets its own baseline catch rate, which handles the seasonal runs |
+| `complete` | the trip was finished when interviewed |
+| `boat` | fished from a boat |
+| `early_start` | started before 7 a.m. |
+| `weekend` | Saturday or Sunday |
+| `flow` | river flow, in 1,000s of cfs |
+| `flow_change` | change in flow from the previous day, in 1,000s of cfs |
+| `log2_turbidity` | turbidity on a log2 scale, so 1 unit = turbidity doubles |
+| `water_temp` | Skagit water temperature at Mount Vernon (°C) |
+| `air_temp` | maximum air temperature (°C) |
+| `rain_3day` | precipitation over the last 3 days, in 10s of mm |
+
+Because `month` is in every model, each condition's effect is a comparison
+**within the same month**: for example, a high-flow March day against a
+normal-flow March day. That is why the monthly anomalies from the old script are
+no longer needed.
+
+The units are chosen so one unit is a meaningful change, which keeps the
+effects readable.
+
+```{r}
+model_data <- read_csv("../wa_interviews_env.csv") %>%
+  mutate(fish           = trout_caught,
+         anglers        = angler_count,
+         month          = factor(month.abb[month], levels = month.abb),
+         season         = case_when(month %in% c("Dec", "Jan", "Feb") ~ "Winter",
+                                    month %in% c("Mar", "Apr", "May") ~ "Spring",
+                                    month %in% c("Jun", "Jul", "Aug") ~ "Summer",
+                                    TRUE                              ~ "Fall"),
+         season         = factor(season, c("Winter", "Spring", "Summer", "Fall")),
+         complete       = trip_status == "Complete",
+         boat           = replace_na(angler_type == "Boat" | boat_used == "Yes", FALSE),
+         early_start    = start_hr < 7,
+         flow           = usgs_flow_cfs / 1000,
+         flow_change    = usgs_flow_cfs_change1 / 1000,
+         log2_turbidity = log2(usgs_turbidity_fnu),
+         water_temp     = usgs_mv_water_temp_c,
+         air_temp       = air_tmax_c,
+         rain_3day      = precip_3day_mm / 10)
+```
+
+### Data for each water body
+
+Each water body uses its main target species and only the conditions measured
+there. This function keeps complete rows, drops months with fewer than 30
+interviews (too few to estimate that month's baseline), and marks the most
+recent 25% of dates as the **test set**. The models are trained on the earlier
+dates and then asked to predict the test dates, the way a real forecast would
+work.
+
+```{r}
+prepare <- function(data, conditions) {
+  data <- data %>%
+    drop_na(fish, anglers, hours, complete, all_of(conditions)) %>%
+    group_by(month) %>%
+    filter(n() >= 30) %>%
+    ungroup() %>%
+    mutate(month = droplevels(month)) %>%
+    arrange(date)
+
+  cutoff <- quantile(data$date, 0.75, type = 1)
+  mutate(data, set = if_else(date <= cutoff, "train", "test"))
+}
+
+cowlitz <- model_data %>%
+  filter(water_body == "Cowlitz River", target_species == "Steelhead") %>%
+  prepare(c("flow", "flow_change", "log2_turbidity", "air_temp", "rain_3day"))
+
+skagit <- model_data %>%
+  filter(water_body == "Skagit River", target_species == "Steelhead") %>%
+  prepare(c("flow", "flow_change", "water_temp", "air_temp", "rain_3day"))
+
+klineline <- model_data %>%
+  filter(water_body == "Klineline Pond", target_species == "Trout") %>%
+  prepare(c("air_temp", "rain_3day"))
+
+bind_rows(cowlitz, skagit, klineline) %>%
+  group_by(water_body) %>%
+  summarise(interviews = n(),
+            train = sum(set == "train"),
+            test = sum(set == "test"),
+            test_starts = min(date[set == "test"]),
+            months_used = paste(levels(droplevels(month)), collapse = " ")) %>%
+  save_table("04_data_by_water_body")
+```
+
+### Helper functions
+
+`fit_nb()` fits a negative binomial model. It is used instead of a Poisson
+model because most trips catch nothing and a few catch a lot, which is more
+spread than a Poisson model allows.
+
+```{r}
+fit_nb <- function(formula, data) {
+  MASS::glm.nb(formula, data = data, control = glm.control(maxit = 100))
+}
+```
+
+`prediction_error()` is the average Poisson deviance: how far the predicted
+fish counts are from the real counts. Lower is better.
+
+```{r}
+prediction_error <- function(observed, predicted) {
+  2 * mean(ifelse(observed > 0, observed * log(observed / predicted), 0) -
+             (observed - predicted))
+}
+```
+
+`compare_models()` compares two models on one water body in two ways:
+
+- **In-sample**, fit to all the data: AIC (lower is better) and a likelihood-ratio
+  test of whether model B explains more than model A
+- **Out-of-sample**, trained on the training dates: prediction error on the
+  test dates, and the correlation between observed and predicted daily catch
+  rates (days with 5+ interviews)
+
+```{r}
+compare_models <- function(data, model_a, model_b) {
+  fit_a <- fit_nb(model_a, data)
+  fit_b <- fit_nb(model_b, data)
+
+  train <- droplevels(filter(data, set == "train"))
+  test  <- filter(data, set == "test", month %in% train$month)
+  test <- test %>%
+    mutate(pred_a = predict(fit_nb(model_a, train), test, type = "response"),
+           pred_b = predict(fit_nb(model_b, train), test, type = "response"))
+
+  daily <- test %>%
+    group_by(date) %>%
+    summarise(n = n(),
+              observed = sum(fish) / sum(hours),
+              model_a  = sum(pred_a) / sum(hours),
+              model_b  = sum(pred_b) / sum(hours)) %>%
+    filter(n >= 5)
+
+  summary <- tibble(
+    AIC_a           = round(AIC(fit_a), 1),
+    AIC_b           = round(AIC(fit_b), 1),
+    LRT_p_value     = signif(anova(fit_a, fit_b)$`Pr(Chi)`[2], 3),
+    test_error_a    = round(prediction_error(test$fish, test$pred_a), 4),
+    test_error_b    = round(prediction_error(test$fish, test$pred_b), 4),
+    daily_cor_a     = round(cor(daily$observed, daily$model_a), 3),
+    daily_cor_b     = round(cor(daily$observed, daily$model_b), 3))
+
+  list(summary = summary, daily = daily, fit_b = fit_b)
+}
+```
+
+`effects()` turns model coefficients into **rate ratios** with 95% confidence
+intervals. A rate ratio of 1.10 means 10% more fish for a one-unit increase
+(or for "yes" compared with "no").
+
+```{r}
+effects <- function(fit) {
+  ci <- confint.default(fit)
+  tibble(term       = names(coef(fit)),
+         rate_ratio = exp(coef(fit)),
+         low        = exp(ci[, 1]),
+         high       = exp(ci[, 2]),
+         p_value    = summary(fit)$coefficients[, 4])
+}
+```
+
+## 1. Effort: number of anglers and hours fished
+
+Each interview is treated as **one group**, and catch is the total fish the
+group caught. Fish are never divided by the number of anglers. Instead, the
+number of anglers and the hours fished are both **predictors** in the model, so
+the data decides how much each one adds:
+
+- `log(anglers)`: does a bigger group catch more? People in a group often don't
+  all fish at once (they share rods, take turns or bring children), so a group
+  of three may not catch three times as much as one angler.
+- `log(hours)`: does a longer trip catch more?
+
+For both, the coefficient is compared with 1:
+
+- coefficient = 1: catch is proportional (double the anglers or hours, double the fish)
+- coefficient below 1: diminishing returns
+- coefficient near 0: no effect
+
+Doubling the anglers or the hours multiplies the expected catch by
+2^coefficient. For example, a coefficient of 0.8 gives 2^0.8 = 1.74, so 74% more
+fish rather than 100% more.
+
+`hours_only` is the same model without the number of anglers, to test whether
+group size adds anything once hours are known.
+
+```{r}
+hours_only <- fish ~ month + complete + boat + early_start + weekend + log(hours)
+
+baseline <- fish ~ month + complete + boat + early_start + weekend +
+  log(anglers) + log(hours)
+```
+
+A small `LRT_p_value` means the number of anglers improves the model. Lower AIC
+and lower test error are better.
+
+```{r}
+effort_cowlitz   <- compare_models(cowlitz,   hours_only, baseline)
+effort_skagit    <- compare_models(skagit,    hours_only, baseline)
+effort_klineline <- compare_models(klineline, hours_only, baseline)
+
+bind_rows("Cowlitz River"  = effort_cowlitz$summary,
+          "Skagit River"   = effort_skagit$summary,
+          "Klineline Pond" = effort_klineline$summary,
+          .id = "water_body") %>%
+  rename(AIC_hours_only = AIC_a, AIC_anglers_and_hours = AIC_b,
+         test_error_hours_only = test_error_a, test_error_anglers_and_hours = test_error_b,
+         daily_cor_hours_only = daily_cor_a, daily_cor_anglers_and_hours = daily_cor_b) %>%
+  save_table("04_effort_comparison")
+```
+
+The estimated anglers and hours coefficients. The raw coefficient is shown, not
+the rate ratio, because it is the number to compare with 1.
+
+```{r}
+bind_rows("Cowlitz River"  = effects(effort_cowlitz$fit_b),
+          "Skagit River"   = effects(effort_skagit$fit_b),
+          "Klineline Pond" = effects(effort_klineline$fit_b),
+          .id = "water_body") %>%
+  filter(term %in% c("log(anglers)", "log(hours)")) %>%
+  mutate(variable        = if_else(term == "log(anglers)", "Anglers in group", "Hours fished"),
+         coefficient     = round(log(rate_ratio), 2),
+         ci_low          = round(log(low), 2),
+         ci_high         = round(log(high), 2),
+         fish_if_doubled = round(2^coefficient, 2),
+         p_value         = signif(p_value, 2)) %>%
+  select(water_body, variable, coefficient, ci_low, ci_high, fish_if_doubled, p_value) %>%
+  save_table("04_anglers_hours_effect")
+```
+
+The rest of this file uses this model, called `baseline`, with both the number
+of anglers and the hours fished.
+
+One caution for the paper: hours fished is partly an outcome, not only a cause.
+Groups that reach their limit go home early, and groups having a slow day may
+quit or keep going. Some of the "diminishing returns" in hours can come from
+that, so describe the hours coefficient as an association.
+
+## 2. Do conditions improve the model?
+
+The **full** model adds the conditions measured at each water body to the
+baseline. `update(baseline, ~ . + ...)` means "the baseline formula plus these
+terms".
+
+```{r}
+cowlitz_full <- update(baseline, ~ . + flow + flow_change + log2_turbidity +
+                         air_temp + rain_3day)
+
+skagit_full <- update(baseline, ~ . + flow + flow_change + water_temp +
+                        air_temp + rain_3day)
+
+klineline_full <- update(baseline, ~ . + air_temp + rain_3day)
+```
+
+```{r}
+conditions_cowlitz   <- compare_models(cowlitz,   baseline, cowlitz_full)
+conditions_skagit    <- compare_models(skagit,    baseline, skagit_full)
+conditions_klineline <- compare_models(klineline, baseline, klineline_full)
+
+comparison <- bind_rows("Cowlitz River"  = conditions_cowlitz$summary,
+                        "Skagit River"   = conditions_skagit$summary,
+                        "Klineline Pond" = conditions_klineline$summary,
+                        .id = "water_body") %>%
+  rename(AIC_baseline = AIC_a, AIC_full = AIC_b,
+         test_error_baseline = test_error_a, test_error_full = test_error_b,
+         daily_cor_baseline = daily_cor_a, daily_cor_full = daily_cor_b)
+
+save_table(comparison, "04_model_comparison")
+
+dir.create("../model_results", showWarnings = FALSE)
+write_csv(comparison, "../model_results/model_comparison.csv")
+```
+
+How to read this table:
+
+- A small `LRT_p_value` and lower `AIC_full` mean the conditions explain some
+  of the variation in the data used to fit the model
+- Lower `test_error_full` and higher `daily_cor_full` mean the conditions also
+  help predict new dates, which is the stronger test
+
+### Effect of each variable
+
+```{r}
+#| fig-width: 11
+#| fig-height: 7
+variable_labels <- c(
+  "log(anglers)"    = "Anglers in group (doubled)",
+  "log(hours)"      = "Hours fished (doubled)",
+  "completeTRUE"    = "Complete trip",
+  "boatTRUE"        = "Boat angler",
+  "early_startTRUE" = "Started before 7 a.m.",
+  "weekendTRUE"     = "Weekend",
+  "flow"            = "Flow (+1,000 cfs)",
+  "flow_change"     = "Flow change from previous day (+1,000 cfs)",
+  "log2_turbidity"  = "Turbidity (doubled)",
+  "water_temp"      = "Water temperature (+1 °C)",
+  "air_temp"        = "Max air temperature (+1 °C)",
+  "rain_3day"       = "3-day precipitation (+10 mm)")
+
+full_effects <- bind_rows("Cowlitz River"  = effects(conditions_cowlitz$fit_b),
+                          "Skagit River"   = effects(conditions_skagit$fit_b),
+                          "Klineline Pond" = effects(conditions_klineline$fit_b),
+                          .id = "water_body") %>%
+  filter(term %in% names(variable_labels)) %>%
+  # Anglers and hours are on a log scale in the model, so their raw rate ratio
+  # is hard to read. Raising it to the power log(2) gives the effect of
+  # doubling the number of anglers or the hours fished.
+  mutate(across(c(rate_ratio, low, high),
+                ~ if_else(term %in% c("log(anglers)", "log(hours)"), .x^log(2), .x)),
+         label = factor(variable_labels[term], rev(variable_labels)),
+         type  = case_when(term %in% c("log(anglers)", "log(hours)") ~ "Effort",
+                           term %in% c("completeTRUE", "boatTRUE", "early_startTRUE",
+                                       "weekendTRUE")              ~ "Trip",
+                           TRUE                                    ~ "Environmental"),
+         type  = factor(type, c("Environmental", "Trip", "Effort")),
+         water_body = factor(water_body, water_order))
+
+effects_plot <- ggplot(full_effects, aes(rate_ratio, label, colour = water_body)) +
+  geom_vline(xintercept = 1, colour = "grey60") +
+  geom_errorbar(aes(xmin = low, xmax = high), width = 0.25, orientation = "y") +
+  geom_point(size = 2.5) +
+  facet_grid(type ~ water_body, scales = "free_y", space = "free_y") +
+  scale_colour_manual(values = water_colors) +
+  scale_x_log10() +
+  labs(title = "Effect of each variable on catch (full model, 95% CI)",
+       subtitle = "Rate ratio above 1 = more fish. Conditions are compared within the same month.",
+       x = "Rate ratio (log scale)", y = NULL) +
+  theme(legend.position = "none")
+
+save_plot(effects_plot, "04_rate_ratios")
+```
+
+```{r}
+full_effects %>%
+  select(water_body, label, rate_ratio, low, high, p_value) %>%
+  mutate(across(c(rate_ratio, low, high), ~ round(.x, 3)),
+         p_value = signif(p_value, 2)) %>%
+  save_table("04_rate_ratios_table")
+```
+
+### Test period: observed vs. predicted daily catch rate
+
+```{r}
+#| fig-width: 11
+#| fig-height: 9
+test_plot <- bind_rows("Cowlitz River"  = conditions_cowlitz$daily,
+          "Skagit River"   = conditions_skagit$daily,
+          "Klineline Pond" = conditions_klineline$daily,
+          .id = "water_body") %>%
+  pivot_longer(c(observed, model_a, model_b), names_to = "series", values_to = "cpue") %>%
+  mutate(series = factor(series, c("observed", "model_a", "model_b"),
+                         c("Observed", "Baseline model", "Full model")),
+         water_body = factor(water_body, water_order)) %>%
+  ggplot(aes(date, cpue, colour = series)) +
+  geom_line() +
+  facet_wrap(~ water_body, scales = "free", ncol = 1) +
+  scale_colour_manual(values = c("Observed" = "grey60", "Baseline model" = "#257de0",
+                                 "Full model" = "#f47230")) +
+  labs(title = "Test period: observed vs. predicted daily catch rate (days with 5+ interviews)",
+       x = NULL, y = "Fish per group-hour", colour = NULL) +
+  theme(legend.position = "top")
+
+save_plot(test_plot, "04_test_predictions")
+```
+
+## 3. Do the effects change by season?
+
+The full model gives each condition one effect for the whole year. The
+**season model** gives each condition a separate effect in each season.
+`season:(flow + ...)` means "a separate flow effect for every season", and so
+on for each condition.
+
+Only seasons with at least 200 interviews are used, so each seasonal effect has
+enough data behind it. The Skagit fishery is almost entirely in winter and
+spring, so it only gets those two.
+
+```{r}
+cowlitz_season <- update(baseline, ~ . + season:(flow + flow_change + log2_turbidity +
+                                                   air_temp + rain_3day))
+
+skagit_season <- update(baseline, ~ . + season:(flow + flow_change + water_temp +
+                                                  air_temp + rain_3day))
+
+klineline_season <- update(baseline, ~ . + season:(air_temp + rain_3day))
+```
+
+`season_test()` fits the full and season models to the same data, tests whether
+the season model is better (likelihood-ratio test), and returns the effect of
+each condition in each season.
+
+```{r}
+season_test <- function(data, full_model, season_model) {
+  data <- data %>%
+    group_by(season) %>%
+    filter(n() >= 200) %>%
+    ungroup() %>%
+    droplevels()
+
+  full_fit   <- fit_nb(full_model, data)
+  season_fit <- fit_nb(season_model, data)
+
+  test <- tibble(seasons     = paste(levels(data$season), collapse = ", "),
+                 AIC_full    = round(AIC(full_fit), 1),
+                 AIC_season  = round(AIC(season_fit), 1),
+                 LRT_p_value = signif(anova(full_fit, season_fit)$`Pr(Chi)`[2], 3))
+
+  by_season <- effects(season_fit) %>%
+    filter(str_detect(term, "^season")) %>%
+    separate(term, into = c("season", "variable"), sep = ":") %>%
+    mutate(season = str_remove(season, "^season"))
+
+  list(test = test, by_season = by_season)
+}
+```
+
+```{r}
+season_cowlitz   <- season_test(cowlitz,   cowlitz_full,   cowlitz_season)
+season_skagit    <- season_test(skagit,    skagit_full,    skagit_season)
+season_klineline <- season_test(klineline, klineline_full, klineline_season)
+
+bind_rows("Cowlitz River"  = season_cowlitz$test,
+          "Skagit River"   = season_skagit$test,
+          "Klineline Pond" = season_klineline$test,
+          .id = "water_body") %>%
+  save_table("04_season_tests")
+```
+
+A small p-value means that at least one condition has a different effect in
+different seasons. The plot shows where.
+
+```{r}
+#| fig-width: 11
+#| fig-height: 8
+season_effects <- bind_rows("Cowlitz River"  = season_cowlitz$by_season,
+                            "Skagit River"   = season_skagit$by_season,
+                            "Klineline Pond" = season_klineline$by_season,
+                            .id = "water_body") %>%
+  mutate(season = factor(season, c("Winter", "Spring", "Summer", "Fall")),
+         label  = factor(variable_labels[variable], variable_labels),
+         water_body = factor(water_body, water_order))
+
+season_plot <- ggplot(season_effects, aes(season, rate_ratio, colour = water_body)) +
+  geom_hline(yintercept = 1, colour = "grey60") +
+  geom_errorbar(aes(ymin = low, ymax = high), width = 0.2) +
+  geom_point(size = 2.5) +
+  facet_grid(label ~ water_body, scales = "free_y", switch = "y",
+             labeller = label_wrap_gen(width = 22)) +
+  scale_colour_manual(values = water_colors) +
+  scale_y_log10() +
+  labs(title = "Effect of each condition by season (95% CI)",
+       subtitle = "Rate ratio above 1 = more fish when the condition is higher than usual for the month",
+       x = NULL, y = NULL) +
+  theme(legend.position = "none", strip.placement = "outside",
+        strip.text.y.left = element_text(angle = 0, hjust = 1))
+
+save_plot(season_plot, "04_season_effects")
+```
+
+```{r}
+season_effects %>%
+  select(water_body, label, season, rate_ratio, low, high, p_value) %>%
+  arrange(water_body, label, season) %>%
+  mutate(across(c(rate_ratio, low, high), ~ round(.x, 3)),
+         p_value = signif(p_value, 2)) %>%
+  save_table("04_season_effects_table")
+```
+
+The season model estimates many effects at once, so a few will look
+significant by chance. Treat single seasonal effects as things to look into
+further, and put more weight on patterns that make sense (for example, flow
+mattering in summer but not in winter) and that also show up in
+`03_seasonal_patterns.qmd`.

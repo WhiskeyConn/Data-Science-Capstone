@@ -1,0 +1,345 @@
+---
+title: "1. Build the trout and steelhead dataset"
+format:
+  html:
+    toc: true
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+This file replaces `wa_build_dataset.R` and `wa_add_usgs.R`. It combines the
+WDFW creel interviews with the environmental data and writes three files:
+
+- `wa_interviews_env.csv`: one row per angler-group interview
+- `wa_daily_env.csv`: one row per water body per day
+- `wa_env_daily.csv`: the environmental data alone, one row per water body per
+  day (used by the all-species files)
+
+Rendering it downloads the USGS and Daymet data, so it takes a few minutes.
+You only need to render it again if the raw data changes.
+
+```{r}
+library(dplyr)
+library(tidyr)
+library(readr)
+library(lubridate)
+library(stringr)
+library(purrr)
+library(dataRetrieval)
+library(daymetr)
+```
+
+## Fishing data
+
+The study uses three water bodies. An interview counts as trout fishing when the
+angler said they were targeting trout or steelhead, and a fish counts as a catch
+when it is a trout or steelhead (kept or released).
+
+```{r}
+study_waters <- c("Cowlitz River", "Skagit River", "Klineline Pond")
+
+trout_targets <- c("Steelhead", "Trout", "Rainbow Trout", "Cutthroat", "Bull Trout")
+
+trout_species <- c("Steelhead", "Rainbow Trout", "Coastal Cutthroat", "Brown Trout",
+                   "Brook Trout", "Bull Trout", "Dolly Varden", "Trout - Unspecified")
+
+interviews <- read_csv("../Washington Data/WDFW-Creel_Analysis_Interview_20261202.csv",
+                       guess_max = 50000)
+catch <- read_csv("../Washington Data/WDFW-Creel_Analysis_Catch_20261202.csv",
+                  guess_max = 50000)
+```
+
+Clock times are stored as text such as `"07:30:00"`. This function turns them
+into decimal hours (7.5), so hours fished is simply end time minus start time.
+
+```{r}
+clock_to_hours <- function(x) {
+  parts <- str_split_fixed(as.character(x), ":", 3)
+  as.numeric(parts[, 1]) + as.numeric(parts[, 2]) / 60 + as.numeric(parts[, 3]) / 3600
+}
+```
+
+Incomplete trips were interviewed while still fishing, so they have no end time.
+For those, the interview time is used as the end time.
+
+`all_trips` keeps every species, because the all-species files (5 and 6) use
+the environmental data built here. `fish` is the trout and steelhead subset.
+
+```{r}
+all_trips <- interviews %>%
+  filter(water_body %in% study_waters) %>%
+  mutate(date         = as_date(event_date),
+         start_hr     = clock_to_hours(fishing_start_time),
+         end_hr       = coalesce(clock_to_hours(fishing_end_time),
+                                 clock_to_hours(interview_time)),
+         hours        = end_hr - start_hr) %>%
+  # remove impossible trips
+  filter(!is.na(hours), hours > 0, hours <= 16, angler_count >= 1) %>%
+  # river surveys start in 2019; keep every Klineline year
+  filter(water_body == "Klineline Pond" | date >= as_date("2019-01-01"))
+
+fish <- filter(all_trips, target_species %in% trout_targets)
+```
+
+Add up the trout and steelhead caught in each interview. Interviews with no
+catch rows caught nothing, so their missing values become 0.
+
+```{r}
+catch_per_interview <- catch %>%
+  filter(species %in% trout_species, fate %in% c("Kept", "Released")) %>%
+  group_by(interview_id) %>%
+  summarise(trout_caught = sum(fish_count, na.rm = TRUE))
+
+fish <- fish %>%
+  left_join(catch_per_interview, by = "interview_id") %>%
+  mutate(trout_caught   = replace_na(trout_caught, 0),
+         year           = year(date),
+         month          = month(date),
+         weekend        = wday(date, week_start = 1) >= 6)
+
+count(fish, water_body)
+```
+
+## Weather locations
+
+Weather is taken where people actually fish, not for the whole river. Skagit
+interviews are mostly between Concrete and Marblemount; Cowlitz interviews are
+mostly around Blue Creek and Barrier Dam.
+
+```{r}
+water_bodies <- read_csv("../Washington Data/WDFW-Creel_Water_Bodies_20261202.csv")
+
+cowlitz_site   <- filter(water_bodies, water_body_desc == "Blue Creek (Cowlitz)")[1, ]
+klineline_site <- filter(water_bodies, water_body_desc == "Klineline Pond")[1, ]
+
+sites <- tibble(
+  water_body = c("Skagit River", "Cowlitz River", "Klineline Pond"),
+  lat        = c(48.53, cowlitz_site$centroid_lat, klineline_site$centroid_lat),
+  lon        = c(-121.75, cowlitz_site$centroid_lon, klineline_site$centroid_lon)
+)
+sites
+```
+
+## USGS river data
+
+| Water body | Gauge | Measures |
+|---|---|---|
+| Skagit | 12194000, near Concrete | flow |
+| Skagit | 12200500, near Mount Vernon | turbidity |
+| Cowlitz | 14238000, below Mayfield Dam | flow |
+| Cowlitz | 14243000, at Castle Rock | turbidity |
+
+```{r}
+usgs_requests <- tribble(
+  ~water_body,     ~site,      ~pcode,  ~variable,
+  "Skagit River",  "12194000", "00060", "usgs_flow_cfs",
+  "Skagit River",  "12200500", "63680", "usgs_turbidity_fnu",
+  "Cowlitz River", "14238000", "00060", "usgs_flow_cfs",
+  "Cowlitz River", "14243000", "63680", "usgs_turbidity_fnu"
+)
+```
+
+This function downloads daily values for one gauge. Turbidity often has no
+daily values, so in that case it downloads the 15-minute readings one year at
+a time and averages them to one value per day.
+
+```{r}
+get_usgs <- function(site, pcode, start = "2019-01-01", end = as.character(Sys.Date())) {
+  id <- paste0("USGS-", site)
+
+  daily <- tryCatch(
+    read_waterdata_daily(monitoring_location_id = id, parameter_code = pcode,
+                         time = c(start, end), skipGeometry = TRUE),
+    error = function(e) NULL)
+
+  if (!is.null(daily) && nrow(daily) > 0) {
+    daily <- as.data.frame(daily) %>%
+      mutate(date = as_date(time), value = as.numeric(value)) %>%
+      # "00003" is the daily mean; keep it when a day has several statistics
+      arrange(date, statistic_id != "00003") %>%
+      distinct(date, .keep_all = TRUE) %>%
+      select(date, value)
+    return(daily)
+  }
+
+  years <- year(as_date(start)):year(as_date(end))
+  readings <- map_dfr(years, function(y) {
+    tryCatch(
+      as.data.frame(read_waterdata_continuous(
+        monitoring_location_id = id, parameter_code = pcode,
+        time = c(paste0(y, "-01-01"), paste0(y, "-12-31")))) %>%
+        transmute(time, value = as.numeric(value)),
+      error = function(e) NULL)
+  })
+
+  if (nrow(readings) == 0) return(tibble(date = as.Date(character()), value = numeric()))
+
+  readings %>%
+    mutate(date = as_date(with_tz(as_datetime(time), "America/Los_Angeles"))) %>%
+    group_by(date) %>%
+    summarise(value = mean(value, na.rm = TRUE))
+}
+```
+
+```{r}
+usgs_daily <- usgs_requests %>%
+  mutate(data = map2(site, pcode, get_usgs)) %>%
+  select(water_body, variable, data) %>%
+  unnest(data) %>%
+  pivot_wider(names_from = variable, values_from = value)
+```
+
+The Skagit water temperature comes from the Mount Vernon daily file you
+downloaded earlier.
+
+```{r}
+skagit_temp <- read_csv("../Washington Data/Skagit Water Temp.csv") %>%
+  filter(statistic_id %in% c("00003", 3)) %>%
+  transmute(water_body = "Skagit River",
+            date = as_date(time),
+            usgs_mv_water_temp_c = as.numeric(value))
+```
+
+## Washington Ecology data
+
+The Ecology files are 15-minute readings. Each parameter is averaged to a
+daily mean, minimum and maximum. Only the daily means of water temperature,
+turbidity and gage height are kept at the end.
+
+```{r}
+read_ecology_folder <- function(folder, water_body_name) {
+  files <- list.files(folder, pattern = "\\.csv$", full.names = TRUE)
+
+  map_dfr(files, read_csv, col_types = cols(.default = col_character())) %>%
+    transmute(param = str_to_lower(str_replace_all(Parameter, "[^A-Za-z]+", "_")),
+              date  = as_date(mdy_hms(`Date/Time`, tz = "America/Los_Angeles")),
+              value = as.numeric(`Result Value`)) %>%
+    filter(!is.na(value), !is.na(date)) %>%
+    group_by(date, param) %>%
+    summarise(mean = mean(value), min = min(value), max = max(value), .groups = "drop") %>%
+    pivot_wider(names_from = param, values_from = c(mean, min, max),
+                names_glue = "eco_{param}_{.value}") %>%
+    mutate(water_body = water_body_name)
+}
+
+ecology_daily <- bind_rows(
+  read_ecology_folder("../Washington Data/Skagit RIver Data", "Skagit River"),
+  read_ecology_folder("../Washington Data/Cowlit River Data", "Cowlitz River")
+)
+```
+
+## Daymet weather
+
+Daymet gives daily air temperature, precipitation and day length for a point.
+It is about a year behind, so the download stops at last year. The Daymet
+server is sometimes slow or down; if the download fails, the weather saved in
+`wa_env_daily.csv` from an earlier run is used instead. Daymet skips
+December 31 in leap years, so dates are built from the year and day of year.
+
+```{r}
+get_daymet <- function(water_body, lat, lon, start_yr, end_yr) {
+  d <- download_daymet(site = water_body, lat = lat, lon = lon,
+                       start = start_yr, end = end_yr,
+                       internal = TRUE, silent = TRUE)$data
+
+  tibble(water_body = water_body,
+         date       = as_date(paste0(d$year, "-01-01")) + (d$yday - 1),
+         air_tmax_c = d$tmax..deg.c.,
+         air_tmin_c = d$tmin..deg.c.,
+         precip_mm  = d$prcp..mm.day.,
+         daylight_s = d$dayl..s.)
+}
+
+years_needed <- all_trips %>%
+  group_by(water_body) %>%
+  summarise(start_yr = min(year(date)),
+            end_yr   = min(max(year(date)), year(Sys.Date()) - 1))
+
+daymet_daily <- tryCatch(
+  sites %>%
+    inner_join(years_needed, by = "water_body") %>%
+    pmap_dfr(get_daymet),
+  error = function(e) {
+    message("Daymet download failed, so using the copy saved in wa_env_daily.csv")
+    read_csv("../wa_env_daily.csv") %>%
+      select(water_body, date, air_tmax_c, air_tmin_c, precip_mm, daylight_s) %>%
+      filter(!is.na(air_tmax_c))
+  })
+```
+
+## Combine the environmental data
+
+All sources are joined by water body and date. `complete()` adds any missing
+calendar days, so "previous day" really means the previous day and not just the
+previous row.
+
+```{r}
+env_daily <- daymet_daily %>%
+  full_join(usgs_daily,    by = c("water_body", "date")) %>%
+  full_join(skagit_temp,   by = c("water_body", "date")) %>%
+  full_join(ecology_daily, by = c("water_body", "date")) %>%
+  group_by(water_body) %>%
+  complete(date = seq(min(date), max(date), by = "day")) %>%
+  arrange(water_body, date) %>%
+  mutate(air_tmean_c    = (air_tmax_c + air_tmin_c) / 2,
+         precip_3day_mm = precip_mm + lag(precip_mm, 1) + lag(precip_mm, 2),
+         usgs_flow_cfs_change1 = usgs_flow_cfs - lag(usgs_flow_cfs)) %>%
+  ungroup() %>%
+  # keep only the variables used in the plots and models
+  select(water_body, date,
+         air_tmax_c, air_tmin_c, air_tmean_c, precip_mm, precip_3day_mm, daylight_s,
+         usgs_flow_cfs, usgs_flow_cfs_change1, usgs_turbidity_fnu, usgs_mv_water_temp_c,
+         eco_water_temp_mean, eco_turbidity_mean, eco_gage_height_mean)
+
+write_csv(env_daily, "../wa_env_daily.csv")
+```
+
+## Final datasets
+
+```{r}
+interviews_env <- fish %>%
+  select(interview_id, water_body, date, year, month, weekend,
+         angler_type, boat_used, trip_status, target_species,
+         angler_count, start_hr, hours,
+         trout_caught) %>%
+  left_join(env_daily, by = c("water_body", "date"))
+
+# One row per water body per day.
+# Each interview counts as one group, so the daily catch rate is
+# total fish / total hours fished by all groups that day (fish per group-hour).
+daily_env <- fish %>%
+  group_by(water_body, date) %>%
+  summarise(n_interviews = n(),
+            group_hours  = sum(hours),
+            trout_caught = sum(trout_caught),
+            cpue         = trout_caught / group_hours,
+            .groups = "drop") %>%
+  left_join(env_daily, by = c("water_body", "date"))
+
+write_csv(interviews_env, "../wa_interviews_env.csv")
+write_csv(daily_env, "../wa_daily_env.csv")
+```
+
+## Checks
+
+```{r}
+interviews_env %>%
+  group_by(water_body) %>%
+  summarise(interviews  = n(),
+            first_year  = min(year),
+            last_year   = max(year),
+            pct_zero    = round(mean(trout_caught == 0) * 100, 1),
+            pooled_cpue = round(sum(trout_caught) / sum(hours), 3))
+```
+
+Percent of interviews that have each main environmental variable:
+
+```{r}
+interviews_env %>%
+  group_by(water_body) %>%
+  summarise(across(c(air_tmax_c, precip_3day_mm, usgs_flow_cfs, usgs_turbidity_fnu,
+                     usgs_mv_water_temp_c, eco_water_temp_mean, eco_gage_height_mean),
+                   ~ round(mean(!is.na(.x)) * 100)))
+```

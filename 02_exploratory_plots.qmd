@@ -1,0 +1,229 @@
+---
+title: "2. Exploratory plots"
+format:
+  html:
+    toc: true
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+This file replaces `wa_eda_plots.R`. Render `01_build_dataset.qmd` first.
+
+Each interview counts as one group, whatever the number of anglers in it, so
+catch rate is **fish per group-hour**: total fish divided by the total hours
+the groups fished.
+
+```{r}
+library(dplyr)
+library(tidyr)
+library(readr)
+library(lubridate)
+library(ggplot2)
+```
+
+Every plot and table is also saved as a PNG for the presentation, in
+`presentation_images/02_exploratory_plots`. Tables are saved as a CSV too.
+`save_images.R` (in this folder) holds the two saving functions.
+
+```{r}
+source("save_images.R")
+image_folder <- "../presentation_images/02_exploratory_plots"
+```
+
+```{r}
+interviews <- read_csv("../wa_interviews_env.csv")
+daily      <- read_csv("../wa_daily_env.csv")
+```
+
+Set the order and color of the three water bodies once, so every plot matches.
+
+```{r}
+water_order <- c("Cowlitz River", "Skagit River", "Klineline Pond")
+water_colors <- c("Cowlitz River" = "#257de0", "Skagit River" = "#f47230",
+                  "Klineline Pond" = "#00b894")
+
+interviews <- interviews %>% mutate(water_body = factor(water_body, water_order))
+daily <- daily %>%
+  mutate(water_body = factor(water_body, water_order),
+         month = month(date))
+
+theme_set(theme_minimal(base_size = 11) +
+            theme(panel.grid.minor = element_blank(),
+                  strip.text = element_text(hjust = 0, face = "bold"),
+                  legend.position = "none"))
+```
+
+A daily catch rate based on one or two interviews is very noisy, so the daily
+plots only use days with 5 or more interviews.
+
+```{r}
+daily5 <- filter(daily, n_interviews >= 5)
+```
+
+## Interviews and catch rate by month
+
+```{r}
+#| fig-width: 11
+#| fig-height: 3.6
+by_month <- interviews %>%
+  group_by(water_body, month) %>%
+  summarise(interviews = n(),
+            cpue = sum(trout_caught) / sum(hours),
+            .groups = "drop")
+
+interviews_plot <- ggplot(by_month, aes(factor(month), interviews, fill = water_body)) +
+  geom_col() +
+  facet_wrap(~ water_body) +
+  scale_fill_manual(values = water_colors) +
+  labs(title = "Number of interviews by month", x = "Month", y = "Interviews")
+
+save_plot(interviews_plot, "02_interviews_by_month")
+```
+
+```{r}
+#| fig-width: 11
+#| fig-height: 3.6
+cpue_month_plot <- by_month %>%
+  filter(interviews >= 30) %>%
+  ggplot(aes(month, cpue, colour = water_body)) +
+  geom_line() +
+  geom_point(size = 2.5) +
+  facet_wrap(~ water_body) +
+  scale_colour_manual(values = water_colors) +
+  scale_x_continuous(breaks = 1:12) +
+  labs(title = "Catch rate by month (months with 30+ interviews)",
+       x = "Month", y = "Fish per group-hour")
+
+save_plot(cpue_month_plot, "02_catch_rate_by_month")
+```
+
+## Daily catch rate against each condition
+
+Each dot is one day. The line splits the days into 8 equal-sized groups
+by the condition and shows the catch rate for each group (total fish divided by
+total group-hours). Turbidity is very skewed, so it is shown on a log10 scale.
+
+```{r}
+daily5 <- daily5 %>%
+  mutate(usgs_turbidity_log10 = log10(usgs_turbidity_fnu),
+         eco_turbidity_log10  = log10(eco_turbidity_mean))
+
+plot_conditions <- function(water, variables, y_max) {
+  days <- daily5 %>%
+    filter(water_body == water) %>%
+    select(date, trout_caught, group_hours, cpue, all_of(unname(variables))) %>%
+    pivot_longer(all_of(unname(variables)), names_to = "variable", values_to = "value") %>%
+    filter(!is.na(value), is.finite(value)) %>%
+    mutate(variable = factor(variable, unname(variables), names(variables)))
+
+  groups <- days %>%
+    group_by(variable) %>%
+    mutate(group = ntile(value, 8)) %>%
+    group_by(variable, group) %>%
+    summarise(value = median(value),
+              cpue  = sum(trout_caught) / sum(group_hours),
+              .groups = "drop")
+
+  ggplot(days, aes(value, cpue)) +
+    geom_point(colour = water_colors[[water]], alpha = 0.2) +
+    geom_line(data = groups, colour = water_colors[[water]]) +
+    geom_point(data = groups, colour = water_colors[[water]], size = 2.5) +
+    facet_wrap(~ variable, scales = "free_x", ncol = 3) +
+    coord_cartesian(ylim = c(0, y_max)) +
+    labs(title = paste0(water, ": daily catch rate vs. conditions"),
+         x = NULL, y = "Fish per group-hour")
+}
+```
+
+In `variables`, the name on the left is the label shown on the plot and the
+text on the right is the column in the data.
+
+```{r}
+#| fig-width: 11
+#| fig-height: 7
+plot_conditions("Cowlitz River", y_max = 0.6, variables = c(
+  "Flow below Mayfield Dam (cfs)"           = "usgs_flow_cfs",
+  "Gage height, Lexington (ft)"             = "eco_gage_height_mean",
+  "Turbidity, Castle Rock (log10 FNU)"      = "usgs_turbidity_log10",
+  "Max air temperature (°C)"                = "air_tmax_c",
+  "3-day precipitation (mm)"                = "precip_3day_mm",
+  "Flow change from previous day (cfs)"     = "usgs_flow_cfs_change1")) %>%
+  save_plot("02_cowlitz_conditions")
+```
+
+```{r}
+#| fig-width: 11
+#| fig-height: 7
+plot_conditions("Skagit River", y_max = 0.6, variables = c(
+  "Flow near Concrete (cfs)"                = "usgs_flow_cfs",
+  "Water temperature, Ecology (°C)"         = "eco_water_temp_mean",
+  "Water temperature, Mount Vernon (°C)"    = "usgs_mv_water_temp_c",
+  "Turbidity, Ecology (log10 NTU)"          = "eco_turbidity_log10",
+  "Max air temperature (°C)"                = "air_tmax_c",
+  "3-day precipitation (mm)"                = "precip_3day_mm")) %>%
+  save_plot("02_skagit_conditions")
+```
+
+```{r}
+#| fig-width: 11
+#| fig-height: 3.8
+plot_conditions("Klineline Pond", y_max = 5, variables = c(
+  "Max air temperature (°C)"                = "air_tmax_c",
+  "3-day precipitation (mm)"                = "precip_3day_mm",
+  "Day length (seconds)"                    = "daylight_s")) %>%
+  save_plot("02_klineline_conditions")
+```
+
+## Catch rate by trip start time
+
+```{r}
+#| fig-width: 11
+#| fig-height: 3.6
+start_time_plot <- interviews %>%
+  mutate(start_time = cut(start_hr, c(0, 6, 8, 10, 12, 14, 16, 24), right = FALSE,
+                          labels = c("<6", "6-8", "8-10", "10-12", "12-14", "14-16", "16+"))) %>%
+  group_by(water_body, start_time) %>%
+  summarise(n = n(), cpue = sum(trout_caught) / sum(hours), .groups = "drop") %>%
+  filter(n >= 30) %>%
+  ggplot(aes(start_time, cpue, fill = water_body)) +
+  geom_col() +
+  facet_wrap(~ water_body, scales = "free_y") +
+  scale_fill_manual(values = water_colors) +
+  labs(title = "Catch rate by trip start time (groups with 30+ interviews)",
+       x = "Trip start time (hour)", y = "Fish per group-hour")
+
+save_plot(start_time_plot, "02_catch_rate_by_start_time")
+```
+
+## Correlations, all months vs. within a season
+
+Spearman correlation between the daily catch rate and each condition. If a
+correlation is strong across all months but weak within a season, the
+relationship is mostly the time of year and not the condition itself.
+
+```{r}
+correlation_vars <- c("usgs_flow_cfs", "eco_gage_height_mean", "usgs_turbidity_fnu",
+                      "eco_turbidity_mean", "eco_water_temp_mean", "usgs_mv_water_temp_c",
+                      "air_tmax_c", "precip_3day_mm")
+
+correlations <- function(days, period) {
+  days %>%
+    group_by(water_body) %>%
+    summarise(period = period,
+              n_days = n(),
+              across(all_of(correlation_vars),
+                     ~ if (sum(!is.na(.x)) >= 20)
+                         round(cor(.x, cpue, method = "spearman", use = "complete.obs"), 2)
+                       else NA))
+}
+
+bind_rows(
+  correlations(daily5, "All months"),
+  correlations(filter(daily5, month %in% c(12, 1, 2, 3, 4)), "Dec-Apr"),
+  correlations(filter(daily5, month %in% 6:9), "Jun-Sep")
+) %>%
+  filter(n_days >= 25) %>%
+  save_table("02_correlations")
+```

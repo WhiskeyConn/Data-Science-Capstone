@@ -1,0 +1,142 @@
+---
+title: "5. Build the all-species dataset"
+format:
+  html:
+    toc: true
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+---
+
+This file replaces `wa_allspecies_build.R`. It keeps **every** interview on the
+Cowlitz, Skagit and Klineline Pond (salmon, steelhead, trout, sturgeon, "any
+species") and counts **every** fish caught, kept or released.
+
+It reuses the environmental data saved by `01_build_dataset.qmd`
+(`wa_env_daily.csv`), so nothing is downloaded twice. Render file 1 first.
+
+It writes:
+
+- `wa_allspecies_interviews_env.csv`: one row per interview
+- `wa_allspecies_daily_env.csv`: one row per water body per day
+
+```{r}
+library(dplyr)
+library(tidyr)
+library(readr)
+library(lubridate)
+library(stringr)
+```
+
+## Species groups
+
+```{r}
+study_waters <- c("Cowlitz River", "Skagit River", "Klineline Pond")
+
+salmon_species <- c("Chinook", "Coho", "Pink", "Sockeye", "Chum", "Salmonid - Unspecified")
+trout_species  <- c("Steelhead", "Rainbow Trout", "Coastal Cutthroat", "Brown Trout",
+                    "Brook Trout", "Bull Trout", "Dolly Varden", "Trout - Unspecified")
+```
+
+## Fishing data
+
+The trip calculations are the same as in file 1.
+
+```{r}
+interviews <- read_csv("../Washington Data/WDFW-Creel_Analysis_Interview_20261202.csv",
+                       guess_max = 50000)
+catch <- read_csv("../Washington Data/WDFW-Creel_Analysis_Catch_20261202.csv",
+                  guess_max = 50000)
+
+clock_to_hours <- function(x) {
+  parts <- str_split_fixed(as.character(x), ":", 3)
+  as.numeric(parts[, 1]) + as.numeric(parts[, 2]) / 60 + as.numeric(parts[, 3]) / 3600
+}
+
+trips <- interviews %>%
+  filter(water_body %in% study_waters) %>%
+  mutate(date         = as_date(event_date),
+         start_hr     = clock_to_hours(fishing_start_time),
+         end_hr       = coalesce(clock_to_hours(fishing_end_time),
+                                 clock_to_hours(interview_time)),
+         hours        = end_hr - start_hr,
+         target_group = case_when(
+           target_species %in% c("Steelhead", "Trout", "Rainbow Trout",
+                                 "Cutthroat", "Bull Trout")              ~ "Steelhead & trout",
+           target_species %in% c("Coho", "Chinook", "Pink", "Sockeye",
+                                 "Chum", "Salmonid")                     ~ "Salmon",
+           target_species == "Sturgeon"                                  ~ "Sturgeon",
+           TRUE                                                          ~ "Any / other / not asked")) %>%
+  filter(!is.na(hours), hours > 0, hours <= 16, angler_count >= 1) %>%
+  filter(water_body == "Klineline Pond" | date >= as_date("2019-01-01"))
+```
+
+Count all fish in each interview, and split them into salmon, trout and other.
+
+```{r}
+catch_per_interview <- catch %>%
+  mutate(group = case_when(species %in% salmon_species ~ "salmon",
+                           species %in% trout_species  ~ "trout",
+                           TRUE                        ~ "other")) %>%
+  group_by(interview_id) %>%
+  summarise(fish_caught   = sum(fish_count, na.rm = TRUE),
+            fish_kept     = sum(fish_count[fate == "Kept"], na.rm = TRUE),
+            fish_released = sum(fish_count[fate == "Released"], na.rm = TRUE),
+            salmon_caught = sum(fish_count[group == "salmon"], na.rm = TRUE),
+            trout_caught  = sum(fish_count[group == "trout"], na.rm = TRUE),
+            other_caught  = sum(fish_count[group == "other"], na.rm = TRUE))
+
+trips <- trips %>%
+  left_join(catch_per_interview, by = "interview_id") %>%
+  mutate(across(c(fish_caught, fish_kept, fish_released,
+                  salmon_caught, trout_caught, other_caught),
+                ~ replace_na(.x, 0)),
+         year    = year(date),
+         month   = month(date),
+         weekend = wday(date, week_start = 1) >= 6)
+
+count(trips, water_body, target_group)
+```
+
+## Add the environmental data
+
+```{r}
+env_daily <- read_csv("../wa_env_daily.csv")
+
+interviews_env <- trips %>%
+  select(interview_id, water_body, date, year, month, weekend,
+         fishing_location, angler_type, boat_used, trip_status,
+         target_species, target_group, angler_count, start_hr,
+         hours, fish_caught, fish_kept, fish_released,
+         salmon_caught, trout_caught, other_caught) %>%
+  left_join(env_daily, by = c("water_body", "date"))
+
+daily_env <- trips %>%
+  group_by(water_body, date) %>%
+  summarise(n_interviews  = n(),
+            group_hours   = sum(hours),
+            fish_caught   = sum(fish_caught),
+            salmon_caught = sum(salmon_caught),
+            trout_caught  = sum(trout_caught),
+            other_caught  = sum(other_caught),
+            share_salmon_anglers = mean(target_group == "Salmon"),
+            cpue = fish_caught / group_hours,   # fish per group-hour
+            .groups = "drop") %>%
+  left_join(env_daily, by = c("water_body", "date"))
+
+write_csv(interviews_env, "../wa_allspecies_interviews_env.csv")
+write_csv(daily_env, "../wa_allspecies_daily_env.csv")
+```
+
+## Checks
+
+```{r}
+interviews_env %>%
+  group_by(water_body) %>%
+  summarise(interviews  = n(),
+            first_year  = min(year),
+            last_year   = max(year),
+            pct_zero    = round(mean(fish_caught == 0) * 100, 1),
+            pooled_cpue = round(sum(fish_caught) / sum(hours), 3))
+```
