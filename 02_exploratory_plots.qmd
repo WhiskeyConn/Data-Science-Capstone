@@ -23,9 +23,7 @@ library(lubridate)
 library(ggplot2)
 ```
 
-Every plot and table is also saved as a PNG for the presentation, in
-`presentation_images/02_exploratory_plots`. Tables are saved as a CSV too.
-`save_images.R` (in this folder) holds the two saving functions.
+
 
 ```{r}
 source("save_images.R")
@@ -37,7 +35,6 @@ interviews <- read_csv("../wa_interviews_env.csv")
 daily      <- read_csv("../wa_daily_env.csv")
 ```
 
-Set the order and color of the three water bodies once, so every plot matches.
 
 ```{r}
 water_order <- c("Cowlitz River", "Skagit River", "Klineline Pond")

@@ -9,10 +9,7 @@ execute:
   message: false
 ---
 
-This file replaces `wa_allspecies_analysis.R`. It repeats the exploratory plots
-and the baseline vs. full comparison using every species, as a check on the
-trout and steelhead results. Render `05_allspecies_build.qmd` first, and
-`04_models.qmd` if you want the comparison at the end.
+
 
 ```{r}
 library(dplyr)

@@ -1,0 +1,827 @@
+---
+title: "Can Environmental Conditions Predict Fishing Success?"
+subtitle: "Trout and steelhead catch rates on the Cowlitz River, Skagit River and Klineline Pond"
+author: "Ian Conner"
+date: today
+abstract: |
+  Most anglers have a theory about what makes a good day of fishing, usually involving rain,
+  river levels, or temperature. This project tests whether public data backs that up. I combined
+  Washington Department of Fish and Wildlife creel interviews with trout and steelhead anglers on
+  the Cowlitz River, the Skagit River and Klineline Pond with daily river flow, turbidity and water
+  temperature from the U.S. Geological Survey and the Washington Department of Ecology, and daily
+  weather from Daymet. Catch was measured as fish per group-hour and modeled with negative binomial
+  regression, comparing a baseline model (month, trip details and fishing effort) with a full model
+  that adds the environmental conditions. Each model was trained on earlier dates and tested on the
+  most recent 25% of dates. The conditions added very little. On the Cowlitz they were
+  statistically significant, mostly because of recent rain, but they lowered prediction error by
+  less than 1%, and on the Skagit and at Klineline Pond they did not help at all. What mattered
+  far more was the time of year, how many people were fishing and for how long, and whether they
+  fished from a boat. The Skagit models also overpredicted the 2025 season by a steady margin,
+  which turns out to be explained by a weak steelhead return that the data has no way to see.
+format:
+  pdf:
+    documentclass: article
+    fontsize: 11pt
+    linestretch: 1.25
+    toc: true
+    toc-title: "Contents"
+    number-sections: true
+    fig-pos: "H"
+    geometry: margin=1in
+    colorlinks: true
+    include-in-header:
+      text: |
+        \makeatletter\renewcommand{\@dotsep}{10000}\makeatother
+bibliography: references.bib
+csl: https://raw.githubusercontent.com/citation-style-language/styles/master/apa.csl
+execute:
+  echo: false
+  warning: false
+  message: false
+---
+
+```{r}
+#| label: setup
+library(dplyr)
+library(readr)
+library(knitr)
+
+options(knitr.kable.NA = "–")
+
+water_order <- c("Cowlitz River", "Skagit River", "Klineline Pond")
+results <- "../presentation_images"
+
+interviews <- read_csv("../wa_interviews_env.csv")
+```
+
+# Introduction
+
+Anyone who has spent time fishing has heard some version of the same advice. Go after it rains.
+Go when the river is dropping and clearing. Avoid the river when it is high and muddy. Almost every angler
+has a theory about what conditions make a good day, and most of those theories are about the
+environment rather than the person holding the rod.
+
+Having grown up fishing, I have my own rules about when to go, like most anglers do.
+What got me interested in this project is that those rules can be tested. Washington's
+Department of Fish and Wildlife (WDFW) has interviewed thousands of anglers at the water and
+published what they caught and how long they fished. At the same time, federal and state agencies
+publish daily river flow, water clarity, water temperature and weather for many of the same
+places. If the environment drives fishing success, it should show up when those two kinds
+of data are put side by side.
+
+The central research question is: **"Can environmental conditions predict fishing success?"**
+Rather than studying fish habitat or behavior directly, I look at the relationship between the
+conditions on a given day and how well people actually did.
+
+## From lakes to rivers
+
+The first version of this project looked quite different. I started with five lakes in
+Washington, used catch records for every species, and matched them to daily weather. Two problems
+came up quickly. Most of the lake records were from April, so there was very little variation in
+season to work with, and the records only counted fish without saying how long anyone had fished.
+A day with more anglers looked like a better fishing day even if each person caught nothing extra.
+The relationships I found with weather were weak and pointed in different directions at different
+lakes.
+
+That pushed me toward WDFW's creel interview data, which records how many people were in each
+group and how many hours they fished, so catch can be measured as a rate instead of a raw count.
+It also pushed me toward rivers, where there is much more environmental data to work with. The
+final study uses three waters:
+
+- **The Cowlitz River**, a large steelhead river in southwest Washington with river flow and
+  turbidity data.
+- **The Skagit River**, a steelhead river in northwest Washington with river flow and water
+  temperature data.
+- **Klineline Pond**, a small stocked trout pond in Vancouver with weather data only.
+
+I also narrowed the analysis to anglers who said they were fishing for trout or steelhead, since
+that was the original interest and since different species almost certainly respond to conditions
+differently.
+
+## Research questions
+
+The research question breaks down into two smaller ones:
+
+1. **Effort:** how much does a group's catch depend on how many people are fishing and how long
+   they fish?
+2. **Conditions:** once the time of year, the trip details and the effort are accounted for, do
+   environmental conditions help predict how many fish a group will catch?
+
+The second question is the main one, and I answer it in the way that matters to an angler: by
+training the models on earlier years and checking whether they can predict later dates they have
+never seen. A condition that explains the past but cannot predict the next trip is not much use to
+someone deciding whether to go fishing tomorrow.
+
+
+# Background and Literature Review
+
+Environmental conditions play an important role in determining where fish live, how they behave
+and when they are most active. For trout, factors such as water temperature, streamflow,
+precipitation and seasonal changes can affect habitat suitability, movement and feeding. These
+relationships matter for fishing because changes in fish activity and location can change an
+angler's chances of catching fish. Understanding how the environment affects fish therefore gives
+a starting point for predicting fishing success.
+
+**Water temperature.** Water temperature is one of the most important environmental factors
+influencing trout behavior. Because trout are ectothermic, their body temperature and metabolism
+depend on the surrounding water, so changes in water temperature can affect feeding activity,
+growth and habitat selection [@sauter2001]. Trout generally do best in relatively cool water, and
+when temperatures become too warm they may move to colder areas. @ebersole2001 found that rainbow
+trout used colder stream sections as thermal refuges during periods of high water temperature, and
+@matthews1997 found that water temperature and dissolved oxygen influenced where rainbow trout
+were found within stream pools. These findings suggest that temperature may affect both how active
+fish are and where they are, which makes it a reasonable candidate for predicting fishing success.
+Water temperature was only available for the Skagit in this project, so I also used air
+temperature at all three waters as a broader measure of conditions.
+
+**Streamflow, rain and turbidity.** Streamflow changes water depth, current speed and the amount
+of usable habitat. Trout move between parts of a stream as these conditions change, looking for
+places that offer food and cover without costing too much energy to hold their position.
+@harvey2006 found that reduced streamflow lowered rainbow trout growth and was linked to the
+amount of drifting invertebrates available as food. Precipitation affects rivers through runoff,
+higher water and lower water clarity, and @white2007 showed that streamflow and turbidity both
+change how well trout find and capture food in winter. For steelhead, which spend part of their
+lives at sea and return to rivers to spawn, flow and temperature also matter because they
+influence when adult fish move upstream [@jonsson2009]. High flows and floods can move adult trout
+long distances or even kill them [@young2010]. So a rise or drop in the river could change both
+how many fish are in a stretch of water and how likely they are to bite.
+
+**Time of year.** Trout feeding changes through the day in response to light, water temperature
+and food [@angradi1990], and it changes through the year as well. Steelhead fisheries are seasonal
+for a simpler reason too: adult fish come back in distinct winter and summer runs, so the number of
+fish available to catch depends heavily on the month. At Klineline Pond the supply of fish is set
+by people. WDFW has stocked rainbow trout there since 1973 and now also stocks brown and cutthroat
+trout [@wdfw_klineline]. Either way, the month is likely to explain much of the variation in
+catch on its own, and any environmental effect has to be measured on top of it.
+
+**From fish behavior to fishing success.** Although the literature links environmental conditions
+to trout behavior, those relationships do not translate directly into fishing success. The number
+of fish caught also depends on technique, experience, effort, regulations and the species being
+targeted. Creel surveys measure catch and effort by interviewing anglers at the water, and their
+results depend on which trips get sampled and on whether a trip was finished when it was
+interviewed [@pollock1994]. That is why every model in this project includes effort and trip
+details alongside the environmental conditions, so that the conditions are not just picking up
+differences in how and how much people fished.
+
+# Data
+
+## Creel interviews
+
+The fishing data come from two WDFW creel tables [@wdfw_interview; @wdfw_catch]. The first has
+one row per interview, where an interview is one group of anglers who were asked how many people
+were fishing, when they started, when they stopped (or whether they were still going), what they
+were targeting and whether they fished from a boat. The second has one row for each species a
+group caught, split into fish kept and fish released.
+
+I kept interviews where the anglers said they were fishing for trout or steelhead, and counted
+every trout or steelhead they caught, whether kept or released. Hours fished is the end time minus
+the start time. Groups that were still fishing when they were interviewed have no end time, so I
+used the interview time instead, and I removed trips with impossible lengths (zero or negative
+hours, or more than 16). River surveys in this dataset start in 2019, so I dropped earlier river
+interviews. Klineline Pond surveys go back to 1990, and I kept all of them.
+
+@tbl-data gives the final interview dataset.
+
+```{r}
+#| label: tbl-data
+#| tbl-cap: "Trout and steelhead interviews used in the study. Anglers and Hours are averages per group."
+interviews %>%
+  group_by(water_body) %>%
+  summarise(Years       = paste(min(year), max(year), sep = "–"),
+            Interviews  = n(),
+            Fish        = sum(trout_caught),
+            Anglers     = round(mean(angler_count), 1),
+            Hours       = round(mean(hours), 1),
+            `% no fish` = round(mean(trout_caught == 0) * 100),
+            `Fish per group-hour` = round(sum(trout_caught) / sum(hours), 2)) %>%
+  arrange(match(water_body, water_order)) %>%
+  rename(`Water body` = water_body) %>%
+  kable(format.args = list(big.mark = ","))
+```
+
+Two things stand out right away. Most groups caught nothing at all: 72% on the Cowlitz, 69% on
+the Skagit and 43% at Klineline Pond. And the Klineline data are much older than the river data,
+with most interviews from 2000 to 2007.
+
+## Environmental data
+
+I pulled environmental data from three sources:
+
+- **USGS** daily river flow for the Skagit near Concrete and the Cowlitz below Mayfield Dam,
+  turbidity for the Cowlitz at Castle Rock, and water temperature for the Skagit near Mount
+  Vernon [@usgs_nwis]. I downloaded these with the `dataRetrieval` package [@decicco2026].
+- **Washington Department of Ecology** gage height for the Cowlitz, and water temperature and
+  turbidity for the Skagit near Mount Vernon [@ecology_flow]. These are 15-minute readings, so I
+  averaged them to one value per day.
+- **Daymet** daily maximum and minimum air temperature, precipitation and day length for each
+  water body [@thornton2022daymet; @thornton2011pixel], downloaded with the `daymetr` package
+  [@hufkens2018].
+
+For the weather, I used the spot where people actually fish rather than the middle of the river.
+Skagit interviews are mostly between Concrete and Marblemount, and Cowlitz interviews are mostly
+around Blue Creek and the Barrier Dam, so those are the points I used, with the Cowlitz and
+Klineline coordinates taken from WDFW's water body table [@wdfw_waterbodies].
+
+Not every condition exists at every water. Klineline Pond has no river gauges, so it only has
+weather. The Skagit has water temperature for almost every interview, but the USGS turbidity
+download came back empty and the Ecology turbidity record only covers about half the interviews,
+so I left turbidity out of the Skagit model. The Cowlitz has turbidity for about three quarters of
+its interviews but no water temperature. Daymet also runs about a year behind, so the 2026
+interviews do not have weather yet.
+
+## Merging the data
+
+This is the step that turns five separate downloads into one dataset. Each source has a different
+set of dates, so I joined them with `full_join()`, which keeps every date that appears in any
+source. `complete()` then fills in any missing calendar days, which matters because two of the
+variables look backward: the three-day precipitation total and the change in flow from the day
+before. Without it, "the previous day" would mean "the previous row", which could be a week
+earlier.
+
+```{r}
+#| echo: true
+#| eval: false
+env_daily <- daymet_daily %>%
+  full_join(usgs_daily,    by = c("water_body", "date")) %>%
+  full_join(skagit_temp,   by = c("water_body", "date")) %>%
+  full_join(ecology_daily, by = c("water_body", "date")) %>%
+  group_by(water_body) %>%
+  complete(date = seq(min(date), max(date), by = "day")) %>%
+  arrange(water_body, date) %>%
+  mutate(precip_3day_mm = precip_mm + lag(precip_mm, 1) + lag(precip_mm, 2),
+         usgs_flow_cfs_change1 = usgs_flow_cfs - lag(usgs_flow_cfs)) %>%
+  ungroup()
+```
+
+The environmental data then gets attached to the fishing data by water body and date. I made two
+versions. The first keeps one row per interview, which is what the models use. The second adds up
+all the interviews on the same day, which is what the daily plots use.
+
+```{r}
+#| echo: true
+#| eval: false
+interviews_env <- fish %>%
+  left_join(env_daily, by = c("water_body", "date"))
+
+daily_env <- fish %>%
+  group_by(water_body, date) %>%
+  summarise(n_interviews = n(),
+            group_hours  = sum(hours),
+            trout_caught = sum(trout_caught),
+            cpue         = trout_caught / group_hours,
+            .groups = "drop") %>%
+  left_join(env_daily, by = c("water_body", "date"))
+```
+
+These are left joins on purpose. Every interview stays in the data even when a condition is
+missing for that day, and the missing values are only dropped later for the model that needs them.
+
+## Measuring success: fish per group-hour
+
+I treat each interview as one group, whatever the number of anglers in it. That choice came from
+looking at the data. People in a group often do not all fish at once. They share rods, take turns
+or fish with children, so dividing a group's catch by the number of people would understate how well
+the people actually fishing did. Instead, the catch rate is the total fish divided by the total
+hours the groups fished:
+
+$$
+\text{catch rate} = \frac{\sum \text{fish caught}}{\sum \text{hours fished}}
+$$
+
+Adding up before dividing, instead of averaging each group's own rate, keeps very short trips from
+dominating. A group that caught one fish in fifteen minutes would otherwise count as four fish per
+hour. A daily catch rate based on one or two interviews is also very noisy, so the daily plots only
+use days with five or more interviews.
+
+# Methodology
+
+## Why not a regular regression
+
+The thing being predicted is the number of fish a group caught. That number has three features
+that make an ordinary linear regression a bad fit. It cannot be negative, it only takes whole
+numbers, and it is extremely lopsided: most groups catch nothing and a few catch many
+(@tbl-spread).
+
+```{r}
+#| label: tbl-spread
+#| tbl-cap: "Fish caught per interview, for the species modeled at each water. The variance is several times larger than the mean everywhere."
+interviews %>%
+  filter((water_body != "Klineline Pond" & target_species == "Steelhead") |
+           (water_body == "Klineline Pond" & target_species == "Trout")) %>%
+  group_by(water_body) %>%
+  summarise(Interviews = n(),
+            Mean       = round(mean(trout_caught), 2),
+            Variance   = round(var(trout_caught), 2),
+            `% zero`   = round(mean(trout_caught == 0) * 100),
+            Most       = max(trout_caught)) %>%
+  arrange(match(water_body, water_order)) %>%
+  rename(`Water body` = water_body) %>%
+  kable(format.args = list(big.mark = ","))
+```
+
+A linear regression would happily predict negative fish for a slow day and would assume the
+spread around the prediction is the same for every group. Neither is true here.
+
+## Poisson and negative binomial models
+
+The standard model for counts is Poisson regression. It predicts the expected number of fish,
+$\mu$, and assumes the counts scatter around that expectation with a variance equal to the mean:
+
+$$
+\text{Var}(\text{fish}) = \mu
+$$
+
+@tbl-spread shows that this does not hold. On the Cowlitz the variance is about 3.6 times the
+mean, on the Skagit about 3.2 times, and at Klineline Pond about 8 times. This is called
+overdispersion, and it makes sense for fishing. Groups differ in skill, gear and luck in ways the
+data do not record, and fish are not spread evenly through a river, so some groups find them and
+most do not. A Poisson model fit to data like this gives standard errors that are too small, which
+would make weak effects look significant.
+
+The negative binomial model fixes this by adding one extra parameter, $\theta$, that lets the
+variance grow faster than the mean:
+
+$$
+\text{Var}(\text{fish}) = \mu + \frac{\mu^2}{\theta}
+$$
+
+When $\theta$ is very large the extra term disappears and the model is the same as Poisson. When
+$\theta$ is small the counts are much more spread out. The model estimates $\theta$ from the data,
+so it decides for itself how overdispersed the catch is. I fit the models with `glm.nb()` from the
+`MASS` package [@venables2002].
+
+Like Poisson regression, the negative binomial model does not predict the number of fish
+directly. It predicts the log of the expected number of fish:
+
+$$
+\log(\mu) = \beta_0 + \beta_1 x_1 + \beta_2 x_2 + \dots
+$$
+
+This is called a log link, and it does two useful things. Taking the exponential of the right-hand
+side always gives a positive number, so the model can never predict negative fish. And it makes
+the effects multiplicative instead of additive. Each coefficient, once exponentiated, becomes a
+**rate ratio**: $e^{\beta}$ is the number the expected catch is multiplied by when that variable
+goes up by one unit. A rate ratio of 1.10 means 10% more fish, 0.90 means 10% fewer, and 1 means
+no effect. Multiplicative effects are the natural way to think about catch rates. A rainy day
+should make a good month 10% better and a slow month 10% better, not add the same fixed number of
+fish to both.
+
+## How the variables enter the model
+
+Because the model works on the log scale, the way each variable enters it changes how its
+coefficient should be read.
+
+**Effort enters as log(hours) and log(anglers).** Because the left side of the model is a log,
+putting the log of hours on the right side gives a power relationship:
+
+$$
+\log(\mu) = \dots + b \log(\text{hours}) \quad \Longrightarrow \quad \mu \propto \text{hours}^{\,b}
+$$
+
+The coefficient $b$ then has a simple meaning. If $b = 1$, catch is proportional to time: fish
+twice as long, catch twice as many fish. That is the same as modeling fish per hour directly. If
+$b$ is below 1, there are diminishing returns, and if $b$ is near 0, time does not matter. Doubling
+the hours multiplies the expected catch by $2^{b}$. The same logic applies to the number of
+anglers. This is better than dividing the catch by hours and anglers before modeling, because that
+would force $b = 1$ for both. Letting the model estimate $b$ is what lets me test whether a group
+of three actually catches three times as much as one person.
+
+**Turbidity enters as log2(turbidity).** Turbidity is very skewed. Most days the river is fairly
+clear, and a few days after big storms it is many times muddier. On a regular scale those few
+muddy days would dominate the estimate. On a log2 scale, one unit means the turbidity doubled,
+which treats going from 2 to 4 the same as going from 20 to 40. That matches how a fish would
+likely experience it.
+
+The other conditions (flow, air temperature, rain) are not logged. Instead I rescaled them so one
+unit is a meaningful change: flow in thousands of cubic feet per second, rain in tens of
+millimeters over three days, and temperature in degrees Celsius.
+
+@tbl-vars lists every variable used in the models.
+
+| Variable | Meaning |
+|---|---|
+| `fish` | trout or steelhead caught in the interview (kept + released) |
+| `month` | month of the trip; each month gets its own baseline catch rate |
+| `complete` | the trip was finished when the group was interviewed |
+| `boat` | the group fished from a boat |
+| `early_start` | the trip started before 7 a.m. |
+| `weekend` | Saturday or Sunday |
+| `log(anglers)`, `log(hours)` | group size and hours fished, on a log scale |
+| `flow`, `flow_change` | river flow, and its change from the previous day (1,000s of cfs) |
+| `log2_turbidity` | turbidity on a log2 scale (Cowlitz only) |
+| `water_temp` | water temperature in degrees Celsius (Skagit only) |
+| `air_temp` | maximum air temperature in degrees Celsius |
+| `rain_3day` | precipitation over the last three days (10s of mm) |
+
+: Model variables. {#tbl-vars}
+
+`month` is in every model, and it does an important job. Steelhead come back in runs and Klineline
+gets stocked on a schedule, so the month already explains a large share of the catch. Because each month
+gets its own baseline, every condition's effect is a comparison **within the same month**, like a
+high-flow March day against a normal-flow March day. Without it, the model could credit flow or
+temperature with what is simply the difference between the winter and summer runs.
+
+I modeled each water separately using its main target species (steelhead on the two rivers, trout
+at Klineline) and only the conditions measured there. I dropped months with fewer than 30
+interviews, since there is not enough data to estimate their baseline, and only kept interviews with
+every variable present. That leaves 4,489 Cowlitz, 2,414 Skagit and 7,522 Klineline interviews.
+
+## Baseline and full models
+
+The **baseline** model knows the month, the trip details and the effort. The **full** model adds
+the environmental conditions. If the conditions matter, the full model should do better.
+
+```{r}
+#| echo: true
+#| eval: false
+baseline <- fish ~ month + complete + boat + early_start + weekend +
+  log(anglers) + log(hours)
+
+cowlitz_full <- update(baseline, ~ . + flow + flow_change +
+                         log2_turbidity + air_temp + rain_3day)
+skagit_full  <- update(baseline, ~ . + flow + flow_change +
+                         water_temp + air_temp + rain_3day)
+klineline_full <- update(baseline, ~ . + air_temp + rain_3day)
+
+fit_nb <- function(formula, data) {
+  MASS::glm.nb(formula, data = data, control = glm.control(maxit = 100))
+}
+```
+
+## Testing on dates the model has not seen
+
+I compared the two models in two ways. The first is **in-sample**: both are fit to all of the data
+and compared with AIC and a likelihood-ratio test.
+
+AIC, the Akaike Information Criterion, scores a model on how well it fits the data while
+penalizing it for every parameter it estimates:
+
+$$
+\text{AIC} = 2k - 2\log L
+$$
+
+Here $k$ is the number of parameters and $L$ is the likelihood, which measures how probable the
+observed data are under the model. A better fit lowers the AIC, and each extra parameter adds 2,
+so a new variable only lowers AIC if it improves the fit by more than it costs. This matters
+because adding variables almost always improves the fit slightly, even when they are only noise.
+Lower AIC is better, and only the difference between two models fit to the same data is
+meaningful. As a rule of thumb, a difference of less than about 2 means the models are
+essentially tied, and a difference of more than 10 is strong evidence for the lower one. The
+likelihood-ratio test asks a related question: whether the extra variables in the full model
+explain more than chance alone would.
+
+Both measures judge how well a model fits the data it was trained on. Neither tests whether the
+model can predict new data, which is why I also used a second comparison.
+
+The second is **out-of-sample**, and it is the test I care about more. I sorted the interviews by
+date, trained both models on the earliest 75% of dates and asked them to predict the most recent
+25%, the same way a real forecast would have to work. The test period starts in early 2025 on both
+rivers and in 2005 at Klineline Pond.
+
+```{r}
+#| echo: true
+#| eval: false
+cutoff <- quantile(data$date, 0.75, type = 1)
+train  <- filter(data, date <= cutoff)
+test   <- filter(data, date > cutoff, month %in% train$month)
+
+test$pred_full <- predict(fit_nb(full, train), test, type = "response")
+```
+
+To score the predictions I used the average Poisson deviance between the observed and predicted
+fish counts, where lower is better:
+
+$$
+\text{error} = \frac{2}{n} \sum_{i=1}^{n} \left[ y_i \log\frac{y_i}{\hat{y}_i} - (y_i - \hat{y}_i) \right]
+$$
+
+This is a better measure than squared error for counts, because it does not let the few groups that
+caught many fish dominate the score. I also checked the correlation between the observed and
+predicted daily catch rates on test days with five or more interviews, which is closer to what an
+angler would care about.
+
+# Results
+
+## When people fish and what they catch
+
+Fishing effort is very uneven through the year (@fig-interviews). Cowlitz interviews peak in
+February and March during the winter steelhead season and again in July for summer steelhead.
+Skagit interviews are almost all from January to April, during the winter steelhead season. Klineline interviews are concentrated from January to May, with a smaller bump in
+November and December.
+
+![Number of trout and steelhead interviews by month.](../presentation_images/02_exploratory_plots/02_interviews_by_month.png){#fig-interviews}
+
+Catch rates differ much more between the three waters than within any one of them (@fig-month).
+Klineline Pond anglers caught about 1.2 fish per group-hour, compared with 0.16 on the Cowlitz and
+0.14 on the Skagit. At Klineline the catch rate is highest in March and April and again in November
+and December, which lines up with when the pond is stocked [@wdfw_klineline]. On the Cowlitz, catch
+rates climb through the summer and peak in October.
+
+![Catch rate by month, for months with at least 30 interviews.](../presentation_images/02_exploratory_plots/02_catch_rate_by_month.png){#fig-month}
+
+## Conditions and the daily catch rate
+
+On the Cowlitz, the daily catch rate looks clearly related to several conditions when all the
+months are pooled together. Lower flow, lower gage height, clearer water and warmer air all go
+with better fishing (@fig-cowlitz). Taken at face value, this suggests that the
+environment does affect catch.
+
+![Cowlitz River daily catch rate against each condition. Each dot is a day with at least five interviews, and the line shows the catch rate in eight equal-sized groups of days.](../presentation_images/02_exploratory_plots/02_cowlitz_conditions.png){#fig-cowlitz}
+
+The problem is that all of these conditions change with the time of year, and so does the catch.
+The Cowlitz is higher, muddier and colder in winter, and it is also when the catch rate is lowest.
+@tbl-cor checks this by calculating the correlations again using only the winter-to-spring months,
+and then only the summer months. Most of them nearly disappear. The correlation with Cowlitz flow
+goes from −0.29 across all months to −0.07 within either period, and the same thing happens to
+gage height and air temperature. Most of what looked like an effect of flow or temperature was
+the difference between the winter and summer runs, which is exactly why `month` is in every
+model.
+
+```{r}
+#| label: tbl-cor
+#| tbl-cap: "Spearman correlation between the daily catch rate and each condition, across all months and within part of the year. A dash means the condition isn't measured there or has too few days."
+read_csv(file.path(results, "02_exploratory_plots/02_correlations.csv")) %>%
+  select(water_body, period, n_days, usgs_flow_cfs, eco_gage_height_mean,
+         usgs_turbidity_fnu, usgs_mv_water_temp_c, air_tmax_c, precip_3day_mm) %>%
+  arrange(match(water_body, water_order)) %>%
+  kable(col.names = c("Water body", "Months", "Days", "Flow", "Gage ht.",
+                      "Turbidity", "Water temp.", "Air temp.", "Rain"))
+```
+
+On the Skagit and at Klineline Pond, every correlation in @tbl-cor is weak, and none is stronger
+than 0.2 in either direction.
+
+## Effort: anglers and hours
+
+Effort has a strong effect on catch, but a less than proportional one (@tbl-effort). The hours coefficient is between
+0.76 and 0.89 at all three waters, so doubling the time on the water raised the expected catch by
+69% to 85% rather than 100%. This result should be interpreted with caution, because hours
+fished is partly a result and not just a cause. Groups that catch their limit go home early and
+groups having a slow day sometimes quit, and both pull the coefficient down. So this is better read
+as an association than as the payoff from staying out longer.
+
+Group size is where the three waters differ most. On the Cowlitz the coefficient is 1.02, so a
+group of two caught about twice as much as one person, as if everyone in the group was fishing the
+whole time. On the Skagit and at Klineline Pond, doubling the group size only raised catch by 27%
+and 22%. That fits groups who share rods, take turns or bring children, and Klineline in particular
+is a popular spot for family fishing and kids' derbies [@wdfw_klineline]. Adding group size to the baseline model lowered the Cowlitz test error by
+about 10% and raised the correlation with the observed daily catch rate from 0.54 to 0.71, so on
+that river it is one of the most useful variables in the model.
+
+```{r}
+#| label: tbl-effort
+#| tbl-cap: "Effect of the number of anglers and the hours fished. A coefficient of 1 means catch is proportional, and 'Fish if doubled' is how many times more fish to expect when the anglers or hours double."
+read_csv(file.path(results, "04_models/04_anglers_hours_effect.csv")) %>%
+  mutate(ci = paste0(ci_low, " to ", ci_high),
+         p_value = format.pval(p_value, digits = 2, eps = 0.001)) %>%
+  select(water_body, variable, coefficient, ci, fish_if_doubled, p_value) %>%
+  kable(col.names = c("Water body", "Variable", "Coefficient", "95% CI",
+                      "Fish if doubled", "p-value"))
+```
+
+## Do the conditions improve the model?
+
+This is the central question of the paper, and the answer is that they add very little. Adding the environmental conditions
+only improved the in-sample fit on the Cowlitz (@tbl-models). There, the likelihood-ratio test was
+significant (p = 0.002) and AIC dropped by 8.5. But when it came to predicting the 2025 and 2026
+test dates, the error only fell from 0.993 to 0.987, which is less than 1%, and the daily
+correlation went from 0.71 to 0.72. On the Skagit the conditions were not significant (p = 0.13)
+and actually made the predictions worse, with the error going up about 2% and the daily
+correlation falling from 0.32 to 0.19. At Klineline Pond they were not significant (p = 0.61) and
+made no real difference.
+
+```{r}
+#| label: tbl-models
+#| tbl-cap: "Baseline model (month, trip details and effort) compared with the full model (baseline plus conditions). Lower AIC and error are better, and a higher daily correlation is better."
+read_csv(file.path(results, "04_models/04_model_comparison.csv")) %>%
+  kable(col.names = c("Water body", "AIC base", "AIC full", "LRT p",
+                      "Error base", "Error full", "Cor. base", "Cor. full"))
+```
+
+@fig-effects shows why. Every environmental rate ratio is within about 10% of 1, and almost all of
+the confidence intervals cross 1. The only clear environmental effect is rain on the Cowlitz: each
+extra 10 mm over the previous three days went with about 10% more fish (rate ratio 1.10, 95% CI
+1.04 to 1.15). That matches the old advice about fishing after a rain, but it is a small effect.
+
+The trip variables are much bigger. Boat anglers caught 65% more fish on the Cowlitz and 86% more
+on the Skagit than bank anglers. Finished trips at Klineline caught 88% more than trips that were
+still going, and weekend trips caught about a quarter fewer fish on the Cowlitz and at Klineline,
+possibly because of crowding. How people fished mattered far more than the conditions they fished
+in.
+
+![Rate ratio for each variable in the full model, with 95% confidence intervals. A rate ratio above 1 means more fish. Conditions are compared within the same month.](../presentation_images/04_models/04_rate_ratios.png){#fig-effects}
+
+## Predicting new dates
+
+@fig-test shows the predictions for the test period next to what actually happened. On the
+Cowlitz both models follow the climb from spring into summer, but the baseline and full model lines
+sit almost on top of each other, which is the visual version of the conditions adding nothing. At
+Klineline Pond the observed catch rate has sharp spikes that neither model predicts, probably on or
+just after stocking days. The Skagit behaves differently and is examined separately in the next section.
+
+![Observed and predicted daily catch rates during the test period, for days with at least five interviews.](../presentation_images/04_models/04_test_predictions.png){#fig-test}
+
+## Why the Skagit model overshoots
+
+On the Skagit, both models sit above the observed catch rate (the grey line) by a fairly
+consistent margin for nearly the entire test period. The predictions rise and fall at roughly the
+right times, but the whole series is shifted upward.
+
+This bias comes from the test season rather than from the model. The Skagit test period is a
+single season, February to April 2025, and it was an unusually poor one. @tbl-skagit-years shows the catch rate for every
+Skagit steelhead season in the data.
+
+```{r}
+#| label: tbl-skagit-years
+#| tbl-cap: "Skagit River steelhead catch by season, January to April."
+interviews %>%
+  filter(water_body == "Skagit River", target_species == "Steelhead",
+         month <= 4, year <= 2025) %>%
+  group_by(Season = as.character(year)) %>%
+  summarise(Interviews = n(),
+            Fish       = sum(trout_caught),
+            Hours      = round(sum(hours)),
+            `Fish per group-hour` = round(sum(trout_caught) / sum(hours), 3)) %>%
+  kable(format.args = list(big.mark = ","))
+```
+
+```{r}
+#| label: split-check
+# Rebuild each river's model data and train/test split, then compare the
+# catch rate in the two periods and what the training months would predict.
+split_data <- function(water, conditions) {
+  interviews %>%
+    filter(water_body == water, target_species == "Steelhead") %>%
+    filter(if_all(c(trout_caught, angler_count, hours, trip_status,
+                    all_of(conditions)), ~ !is.na(.x))) %>%
+    group_by(month) %>%
+    filter(n() >= 30) %>%
+    ungroup() %>%
+    mutate(set = if_else(date <= quantile(date, 0.75, type = 1),
+                         "train", "test"))
+}
+
+period_rates <- function(data) {
+  data %>%
+    group_by(set) %>%
+    summarise(rate = sum(trout_caught) / sum(hours)) %>%
+    tibble::deframe() %>%
+    round(3)
+}
+
+skagit_split <- split_data("Skagit River",
+  c("usgs_flow_cfs", "usgs_flow_cfs_change1", "usgs_mv_water_temp_c",
+    "air_tmax_c", "precip_3day_mm"))
+cowlitz_split <- split_data("Cowlitz River",
+  c("usgs_flow_cfs", "usgs_flow_cfs_change1", "usgs_turbidity_fnu",
+    "air_tmax_c", "precip_3day_mm"))
+
+skagit_rates  <- period_rates(skagit_split)
+cowlitz_rates <- period_rates(cowlitz_split)
+
+month_rates <- skagit_split %>%
+  filter(set == "train") %>%
+  group_by(month) %>%
+  summarise(train_rate = sum(trout_caught) / sum(hours))
+
+skagit_test   <- inner_join(filter(skagit_split, set == "test"), month_rates,
+                            by = "month")
+expected_fish <- round(sum(skagit_test$hours * skagit_test$train_rate))
+observed_fish <- sum(skagit_test$trout_caught)
+```
+
+From 2021 to 2024 the catch rate was between about 0.12 and 0.17 fish per group-hour (2022 is
+higher but has very few interviews). In 2025 it fell to 0.06, roughly half of a normal year, and
+it was low in every month of the season, not just one. The model learns its monthly baselines from
+2021 to 2024, so it predicts 2025 as if it were a typical season. It has no way of knowing otherwise,
+because nothing in it measures how many fish are actually in the river. In the interviews the
+model was trained on, the catch rate was `r skagit_rates[["train"]]` fish per group-hour, and in
+the test interviews it was `r skagit_rates[["test"]]`. Using only the training months' catch
+rates, I would have expected about `r expected_fish` fish in the test interviews, and the anglers
+actually caught `r observed_fish`.
+
+WDFW's own records explain what happened. The preseason forecast for the 2025 Skagit wild
+steelhead return was 7,019 fish, but in-season estimates kept trending down and managers cut it to
+5,151, then closed the fishery on April 11, a few days before its scheduled end
+[@wdfw2025skagit]. Fewer fish came back than expected, so every group had fewer chances, and the
+catch rate dropped across the board.
+
+That explains why the overshoot is so steady. A smaller run lowers the catch rate on every day of
+the season by roughly the same proportion, so the model's error shows up as a constant shift
+rather than as random misses. The Cowlitz is a useful comparison here. Its catch rate in the
+training period (`r cowlitz_rates[["train"]]`) and in the test period
+(`r cowlitz_rates[["test"]]`) were almost identical, and its predictions do not show the same
+shift.
+
+This is probably the most useful single finding in the project, because it shows what is actually
+missing from the models. The environmental conditions describe the river, but the biggest driver
+of catch in a given year is how many fish came back, and that is not in any of the data I used. It
+also explains why adding the conditions made the Skagit predictions worse instead of better. The
+full model has more parameters fit to four seasons of data, and when the fifth season looked
+nothing like the first four, those extra estimates only added noise.
+
+# Ethical Considerations
+
+## Pressure on fish populations
+
+One of the main ethical concerns with this project is its possible effect on fish populations. If
+it had found conditions that reliably lead to better fishing, the results could send more anglers
+to particular places at particular times and increase pressure on those fish. That matters more
+for steelhead than for stocked trout. Wild Skagit steelhead belong to the Puget Sound steelhead
+population, which has been listed as threatened under the Endangered Species Act since 2007
+[@nmfs2007], and the 2025 season described above was cut short to protect that population
+[@wdfw2025skagit]. To address
+this, I have focused on understanding the relationships between conditions and fishing outcomes
+rather than recommending where or when to fish. As it turned out, the conditions were weak
+predictors, so the results are unlikely to concentrate fishing pressure in practice.
+
+## Bias in the survey data
+
+Creel surveys do not sample every day or every angler. Survey effort is concentrated in the main
+fishing seasons (@fig-interviews), the two rivers were surveyed in different years from Klineline
+Pond, and most Klineline interviews are from the early 2000s. The catch is reported by the anglers
+themselves, and trips that were still going when they were interviewed are counted alongside
+finished trips. To limit the effect of these differences, every model includes the month, whether
+the trip was finished and the effort, each water is modeled separately, and I did not draw
+conclusions about months with very few interviews. None of this removes sampling bias, and the
+results describe the surveyed fisheries rather than all fishing in Washington.
+
+## Catch is not population health
+
+Fishing success does not measure the health or size of a fish population. A higher catch rate can
+come from conditions that make fish easier to catch, a recent stocking, a strong hatchery return or
+more skilled anglers, rather than from more or healthier fish. I have kept recorded fishing
+outcomes separate from claims about fish populations, and I have described the relationships here
+as associations, not causes. This applies especially to hours fished, which is partly a result of
+how well a trip is going.
+
+## Privacy and how the results might be used
+
+The WDFW interview data are public and do not include anglers' names, and I only use them in
+summary form, so privacy is not a major concern here. The bigger concern is how a tool built on
+this kind of work might be presented. A fishing forecast could easily be read as a guarantee, even
+though the models here explain only a small share of the variation in catch. Anything built on
+this would need to be clear about that uncertainty. At the same time, the Skagit result shows how
+this kind of analysis could be useful to fisheries managers, since a catch rate running well below
+what the model expects is an early sign that a run is coming in weak.
+
+# Conclusion
+
+## Summary of findings
+
+This project asked whether environmental conditions can predict fishing success. After combining
+WDFW creel interviews with river and weather data for 19,132 trout and steelhead interviews on the
+Cowlitz River, the Skagit River and Klineline Pond, my answer is mostly no.
+
+Once the month, the trip details and the effort are known, the environmental conditions add very
+little. On the Cowlitz they were statistically significant, mostly because recent rain went with
+better fishing, but they improved predictions of new dates by less than 1%. On the Skagit and at
+Klineline Pond they did not improve predictions at all. Many of the conditions look strongly
+related to catch when the whole year is pooled together, but those relationships mostly disappear
+once you compare days within the same part of the year, because flow, turbidity, rain and
+temperature all change with the same seasons that bring the steelhead runs and the stocking trucks.
+
+What does matter is when and how people fish. The month explains the big swings in catch through
+the year, effort explains much of the difference between groups, and things like fishing from a
+boat make a bigger difference than any condition I measured. The Skagit result also showed that the
+biggest thing missing from the models is not another weather variable but the number of fish that
+actually came back that year.
+
+## Limitations
+
+The data have some clear limits. Interviews are concentrated in a few months at each water, most
+trips caught nothing, and the conditions are measured at gauges that can be miles from where people
+were fishing. Klineline's data are mostly twenty years old. The Skagit test period is only one
+season, so it is not possible to tell how often a year like 2025 occurs. The models also only use daily
+averages, while conditions can change considerably within a single fishing trip.
+
+## Next steps
+
+There are a few clear directions for where this project could go next.
+
+- **Seasonal effects.** Every model here gives each condition one effect for the whole year. It is
+  possible that flow matters in summer when the river is low but not in winter when it is already
+  high, or that rain matters more in some seasons than others. Letting each condition have a
+  separate effect in each season, and looking at whether unusually good or bad days have unusual
+  conditions for their time of year, would be the next analysis I would run.
+- **Fish abundance.** The Skagit result suggests this is the most important missing variable.
+  Run size forecasts, in-season run estimates, and the weekly adult fish counts at the Cowlitz
+  Salmon Hatchery could all be matched to the interviews the same way the weather was.
+- **Stocking records.** WDFW publishes when and how many fish it stocks at Klineline Pond, which
+  would likely explain the sharp spikes the models miss.
+- **More waters and more states.** This study covers three waters in one state, so it cannot say
+  anything about fishing nationally. Every body of water behaves in its own way, and the results
+  here already differ between the three waters: group size mattered far more on the Cowlitz than
+  on the Skagit or at Klineline, and rain only mattered on the Cowlitz. Collecting creel and
+  environmental data for more rivers and lakes, and from other states, would show which
+  relationships hold across many places and which are specific to one water.
+- **Other models.** A random forest or similar model could test whether the conditions matter in
+  non-linear ways that a negative binomial model with straight-line effects would miss.
+
+Until data on how many fish are actually in the water are included, the best predictor of a good
+fishing day I found is still the time of year.
+
+# Bibliography {.unnumbered}
+
+::: {#refs}
+:::

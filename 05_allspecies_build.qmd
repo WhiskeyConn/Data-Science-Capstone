@@ -9,17 +9,7 @@ execute:
   message: false
 ---
 
-This file replaces `wa_allspecies_build.R`. It keeps **every** interview on the
-Cowlitz, Skagit and Klineline Pond (salmon, steelhead, trout, sturgeon, "any
-species") and counts **every** fish caught, kept or released.
 
-It reuses the environmental data saved by `01_build_dataset.qmd`
-(`wa_env_daily.csv`), so nothing is downloaded twice. Render file 1 first.
-
-It writes:
-
-- `wa_allspecies_interviews_env.csv`: one row per interview
-- `wa_allspecies_daily_env.csv`: one row per water body per day
 
 ```{r}
 library(dplyr)

@@ -9,10 +9,9 @@ execute:
   message: false
 ---
 
-This file is new. It looks at how the conditions and the catch rate change
+Looks at how the conditions and the catch rate change
 through the year, and whether the days with unusually high or low catch rates
-(spikes and falls) have different conditions. Render `01_build_dataset.qmd`
-first.
+(spikes and falls) have different conditions. (not included in final paper)
 
 ```{r}
 library(dplyr)

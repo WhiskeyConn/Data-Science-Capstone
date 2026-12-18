@@ -9,8 +9,8 @@ execute:
   message: false
 ---
 
-This file replaces `wa_models.R`. It fits negative binomial models of the
-number of trout or steelhead caught in each interview and answers three
+Negative binomial models of the number of trout or 
+steelhead caught in each interview and answers three
 questions:
 
 1. **Effort:** each interview is treated as one group. How does catch change
@@ -30,9 +30,7 @@ library(stringr)
 library(ggplot2)
 ```
 
-Every plot and table is also saved as a PNG for the presentation, in
-`presentation_images/04_models`. Tables are saved as a CSV too.
-`save_images.R` (in this folder) holds the two saving functions.
+
 
 ```{r}
 source("save_images.R")

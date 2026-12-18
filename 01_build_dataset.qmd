@@ -17,8 +17,6 @@ WDFW creel interviews with the environmental data and writes three files:
 - `wa_env_daily.csv`: the environmental data alone, one row per water body per
   day (used by the all-species files)
 
-Rendering it downloads the USGS and Daymet data, so it takes a few minutes.
-You only need to render it again if the raw data changes.
 
 ```{r}
 library(dplyr)
